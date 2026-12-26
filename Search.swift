@@ -151,3 +151,78 @@ struct PhotoSearch: View {
         }
     }
 }
+
+// Tìm theo chữ: bỏ dấu, không cần đúng thứ tự từ
+func plain(_ t: String) -> [String] {
+    t.lowercased().replacingOccurrences(of: "đ", with: "d")
+        .folding(options: .diacriticInsensitive, locale: nil)
+        .split { !$0.isLetter && !$0.isNumber }.map(String.init)
+}
+let textCache = NSCache<NSString, NSString>()
+func matches(_ p: Product, _ q: String, _ tags: String) -> Bool {
+    let key = p.code as NSString
+    let base: String
+    if let c = textCache.object(forKey: key) { base = c as String } else {
+        let desc = (p.descriptionHtml ?? "").replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        base = plain(p.name + " " + desc).joined(separator: " ")
+        textCache.setObject(base as NSString, forKey: key)
+    }
+    let hay = " " + base + " " + plain(tags).joined(separator: " ")
+    let skip: Set<String> = ["ao", "hinh", "in", "co", "chiec", "cai", "con"]
+    let all = plain(q)
+    let words = all.filter { !skip.contains($0) }
+    return (words.isEmpty ? all : words).allSatisfy { hay.contains(" " + $0) }
+}
+
+let viWords = ["car": "xe hơi ô tô", "automobile": "xe hơi ô tô", "bicycle": "xe đạp", "motorcycle": "xe máy",
+    "airplane": "máy bay", "boat": "thuyền", "ship": "tàu", "bird": "chim", "horse": "ngựa", "dog": "chó",
+    "cat": "mèo", "bear": "gấu", "fish": "cá", "butterfly": "bướm", "flower": "hoa bông", "tree": "cây",
+    "fruit": "trái cây", "citrus": "cam chanh", "lemon": "chanh", "sun": "mặt trời", "mountain": "núi",
+    "people": "người", "ball": "bóng"]
+
+// iPhone tự nhận vật thể và đọc chữ trong ảnh
+func recognize(_ urls: [String]) -> String {
+    var found = Set<String>()
+    for url in urls {
+        autoreleasepool {
+            guard let img = UIImage(contentsOfFile: local(url).path)?.cgImage else { return }
+            let text = VNRecognizeTextRequest()
+            text.recognitionLevel = .accurate
+            try? VNImageRequestHandler(cgImage: img).perform([text])
+            for t in text.results ?? [] { if let s = t.topCandidates(1).first?.string { found.insert(s) } }
+            // Xem cả ảnh và riêng vùng ngực, nơi thường có hình in
+            let chest = part(img, CGRect(x: 0.3, y: 0.28, width: 0.4, height: 0.35))
+            for piece in [img, chest].compactMap({ $0 }) {
+                let c = VNClassifyImageRequest()
+                try? VNImageRequestHandler(cgImage: piece).perform([c])
+                for o in c.results ?? [] where o.confidence > 0.15 {
+                    for w in o.identifier.split(separator: "_") { if let v = viWords[String(w)] { found.insert(v) } }
+                }
+            }
+        }
+    }
+    return found.joined(separator: " ")
+}
+
+extension Store {
+    func scan() async {
+        busy = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        var all = tags
+        let todo = products.filter { all[$0.code] == nil }
+        for (n, p) in todo.enumerated() {
+            let urls = p.colors.first.map { Array(p.pictures($0).prefix(4)) } ?? []
+            // Chưa có ảnh trong máy thì để lần sau
+            if urls.contains(where: { FileManager.default.fileExists(atPath: local($0).path) }) {
+                all[p.code] = await Task.detached { recognize(urls) }.value
+            }
+            if n % 10 == 0 { progress.text = "AI đang xem hình: \(n)/\(todo.count)" }
+            if n % 100 == 99 { tags = all; UserDefaults.standard.set(all, forKey: "tags") }
+        }
+        tags = all
+        UserDefaults.standard.set(all, forKey: "tags")
+        progress.text = "AI đã xem xong. Gõ vào ô tìm kiếm, ví dụ: xe hơi"
+        UIApplication.shared.isIdleTimerDisabled = false
+        busy = false
+    }
+}

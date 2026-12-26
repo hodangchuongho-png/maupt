@@ -19,6 +19,7 @@ struct Product: Codable, Identifiable {
     let categories: [Cat]?; let variants: [Variant]; let media: [Media]
     let sharedSizeChart: Chart?; let sizeGuideImageUrl: String?
     var price: Double?
+    let descriptionHtml: String?
     var updated: Date?
     var stamp: String?
     var id: String { code }
@@ -91,6 +92,7 @@ struct StatusRow: View {
 
 @MainActor final class Store: ObservableObject {
     let progress = SyncProgress()
+    @Published var tags = UserDefaults.standard.dictionary(forKey: "tags") as? [String: String] ?? [:]
     @Published var products: [Product] = []
     @Published var busy = false
     private var db: [String: Product] = [:]
@@ -377,7 +379,7 @@ struct Home: View {
         let k = norm(q)
         if !k.isEmpty {
             let byCode = a.filter { k.first!.isNumber ? norm($0.code).contains(k) : norm($0.code).hasPrefix(k) }
-            a = byCode.isEmpty ? a.filter { $0.name.localizedStandardContains(q) } : byCode
+            a = byCode.isEmpty ? a.filter { matches($0, q, store.tags[$0.code] ?? "") } : byCode
         }
         if sort != 0 { a.sort { sort == 1 ? ($0.price ?? 0) < ($1.price ?? 0) : ($0.price ?? 0) > ($1.price ?? 0) } }
         return a
@@ -454,6 +456,7 @@ struct Home: View {
                 Menu("Cập nhật") {
                     Button("Tải mẫu mới") { Task { await store.update(full: false) } }
                     Button("Làm mới tất cả: giá, màu, tồn (lâu)") { Task { await store.update(full: true) } }
+                    Button("Nhận diện hình in (AI)") { Task { await store.scan() } }
                     Picker("Ảnh tải sẵn", selection: $limit) {
                         Text("4 ảnh mỗi màu").tag(4)
                         Text("Tất cả các góc (rất nặng)").tag(99)
