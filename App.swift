@@ -11,7 +11,7 @@ struct Item: Codable {
     var stamp: String { "\(price ?? 0)|\(colorCount ?? 0)|\((sizes ?? []).joined())|\(primaryMedia?.url ?? "")" }
 }
 struct Media: Codable { let url: String; let fileName: String?; let altText: String?; let position: Int? }
-struct Variant: Codable { let colorCode: String; let colorName: String; let sizeName: String; let availableQuantity: Int? }
+struct Variant: Codable { let colorCode: String; let colorName: String; let sizeName: String; let availableQuantity: Int?; let price: Double? }
 struct Cat: Codable { let name: String }
 struct Chart: Codable { let headers: [String]; let rows: [[String]] }
 struct Product: Codable, Identifiable {
@@ -19,6 +19,7 @@ struct Product: Codable, Identifiable {
     let categories: [Cat]?; let variants: [Variant]; let media: [Media]
     let sharedSizeChart: Chart?; let sizeGuideImageUrl: String?
     var price: Double?
+    var updated: Date?
     var stamp: String?
     var id: String { code }
     var colors: [String] {
@@ -109,16 +110,47 @@ struct StatusRow: View {
         UserDefaults.standard.set(order, forKey: "order")
         publish()
     }
+    func page(_ query: String, _ n: Int) async throws -> Page {
+        try JSONDecoder().decode(Page.self, from: await get("\(API)?\(query)page=\(n)&pageSize=24&sort=newest"))
+    }
+    // Đọc 6 trang cùng lúc cho nhanh
     func list(_ query: String) async throws -> [Item] {
-        var all: [Item] = []
-        var page = 1
-        while true {
-            let p = try JSONDecoder().decode(Page.self, from: await get("\(API)?\(query)page=\(page)&pageSize=24&sort=newest"))
-            all += p.items
-            progress.text = "Đang đọc danh sách: \(all.count)/\(p.totalItems)"
-            if p.items.isEmpty || all.count >= p.totalItems { return all }
-            page += 1
+        let first = try await page(query, 1)
+        let last = max(1, (first.totalItems + 23) / 24)
+        var pages = [1: first.items]
+        for start in stride(from: 2, through: last, by: 6) {
+            try await withThrowingTaskGroup(of: (Int, [Item]).self) { g in
+                for n in start...min(start + 5, last) { g.addTask { (n, try await self.page(query, n).items) } }
+                for try await (n, items) in g { pages[n] = items }
+            }
+            progress.text = "Đang đọc danh sách: \(pages.count)/\(last) trang"
         }
+        return (1...last).flatMap { pages[$0] ?? [] }
+    }
+    var limit: Int {
+        let n = UserDefaults.standard.integer(forKey: "limit")
+        return n == 0 ? 4 : n
+    }
+    // Lấy chi tiết một mẫu; ảnh lỗi không làm mất mẫu
+    nonisolated func fetch(_ code: String, _ old: Product?, _ limit: Int, _ price: Double?) async -> (Product?, Int) {
+        var p: Product
+        if let old { p = old } else {
+            guard let d = try? await get("\(API)/\(code)"),
+                  let n = try? JSONDecoder().decode(Product.self, from: d) else { return (nil, 0) }
+            p = n
+            p.updated = Date()
+        }
+        p.price = price ?? p.variants.compactMap(\.price).min() ?? p.price
+        var bad = 0
+        for u in p.wanted(limit) { do { try await saveImage(u) } catch { bad += 1 } }
+        return (p, bad)
+    }
+    func refresh(_ code: String) async -> String {
+        let (p, bad) = await fetch(code, nil, limit, nil)
+        guard let p else { return "Không cập nhật được, kiểm tra mạng" }
+        db[code] = p
+        save()
+        return bad > 0 ? "Đã cập nhật, còn thiếu \(bad) ảnh" : "Đã cập nhật"
     }
     func update(full: Bool) async {
         busy = true
@@ -132,34 +164,29 @@ struct StatusRow: View {
                 items += try await list("category=LEGACY_TAT_CA_SAN_PHAM_NU&")
             }
             order = items.map(\.code)
-            let saved = UserDefaults.standard.integer(forKey: "limit")
-            let limit = saved == 0 ? 4 : saved
-            let tag = "|v2|\(limit)"
-            let todo = items.filter { full || db[$0.code]?.stamp != $0.stamp + tag }
-            var done = 0, failed = 0
-            for start in stride(from: 0, to: todo.count, by: 3) {
-                await withTaskGroup(of: Product?.self) { g in
-                    for item in todo[start..<min(start + 3, todo.count)] {
-                        g.addTask {
-                            do {
-                                var p = try JSONDecoder().decode(Product.self, from: await get("\(API)/\(item.code)"))
-                                for u in p.wanted(limit) { try await saveImage(u) }
-                                p.price = item.price
-                                p.stamp = item.stamp + tag
-                                return p
-                            } catch { return nil }
-                        }
+            let limit = self.limit
+            for i in items { db[i.code]?.price = i.price }
+            let todo = items.filter { i in
+                guard !full, let p = db[i.code] else { return true }
+                return p.wanted(limit).contains { !FileManager.default.fileExists(atPath: local($0).path) }
+            }
+            var done = 0, failed = 0, missing = 0
+            for start in stride(from: 0, to: todo.count, by: 4) {
+                await withTaskGroup(of: (Product?, Int).self) { g in
+                    for item in todo[start..<min(start + 4, todo.count)] {
+                        let old = full ? nil : db[item.code]
+                        g.addTask { await self.fetch(item.code, old, limit, item.price) }
                     }
-                    for await p in g {
+                    for await (p, bad) in g {
                         done += 1
+                        missing += bad
                         if let p { db[p.code] = p } else { failed += 1 }
-                        progress.text = "Đang tải \(done)/\(todo.count) mẫu (lỗi \(failed))"
+                        progress.text = "Đang tải \(done)/\(todo.count) mẫu cần tải"
                     }
                 }
-                if start % 150 == 0 { save() }
+                if start % 100 == 0 { save() }
             }
-            progress.text = "Xong. Mới/đổi: \(todo.count - failed), lỗi: \(failed)"
-                + (failed > 0 ? ". Bấm Cập nhật để tải lại mẫu lỗi." : "")
+            progress.text = "Xong \(todo.count) mẫu. Lỗi: \(failed) mẫu, \(missing) ảnh"
         } catch { progress.text = "Không tải được. Kiểm tra mạng rồi bấm lại." }
     }
 }
@@ -254,7 +281,11 @@ struct Thumb: View {
 }
 
 struct Detail: View {
-    let p: Product
+    let first: Product
+    @EnvironmentObject var store: Store
+    var p: Product { store.products.first { $0.code == first.code } ?? first }
+    @State private var syncing = false
+    @State private var result = ""
     @State private var color = ""
     @State private var loading = false
     @State private var note = ""
@@ -293,6 +324,8 @@ struct Detail: View {
                 }
                 Text(p.name).font(.headline)
                 Text(money(p.price)).font(.title2.bold())
+                if !result.isEmpty { Text(result).font(.footnote) }
+                if let d = p.updated { Text("Cập nhật lúc \(d.formatted(date: .numeric, time: .shortened))").font(.caption).foregroundStyle(.secondary) }
                 Text("Màu (\(p.colors.count))").font(.headline)
                 ForEach(p.colors, id: \.self) { name in
                     Button { color = name } label: {
@@ -318,6 +351,12 @@ struct Detail: View {
                 }
             }.padding()
         }.navigationTitle(p.code)
+        .toolbar {
+            Button(syncing ? "Đang tải…" : "Cập nhật") {
+                syncing = true
+                Task { result = await store.refresh(first.code); syncing = false }
+            }.disabled(syncing || store.busy)
+        }
         .fullScreenCover(item: $shot) { s in
             Viewer(urls: p.pictures(color.isEmpty ? (p.colors.first ?? "") : color)
                 .filter { FileManager.default.fileExists(atPath: local($0).path) }, current: s.id)
@@ -331,23 +370,29 @@ struct Home: View {
     @State private var cat = "Tất cả"
     @AppStorage("limit") private var limit = 4
     @AppStorage("grid") private var grid = false
+    @State private var sort = 0
+    func norm(_ t: String) -> String { t.uppercased().filter { $0.isLetter || $0.isNumber } }
+    func filtered() -> [Product] {
+        var a = store.products.filter { p in cat == "Tất cả" || (p.categories ?? []).contains { $0.name == cat } }
+        let k = norm(q)
+        if !k.isEmpty {
+            let byCode = a.filter { k.first!.isNumber ? norm($0.code).contains(k) : norm($0.code).hasPrefix(k) }
+            a = byCode.isEmpty ? a.filter { $0.name.localizedStandardContains(q) } : byCode
+        }
+        if sort != 0 { a.sort { sort == 1 ? ($0.price ?? 0) < ($1.price ?? 0) : ($0.price ?? 0) > ($1.price ?? 0) } }
+        return a
+    }
     var body: some View {
         let cats = ["Tất cả"] + Set(store.products.flatMap { ($0.categories ?? []).map(\.name) }).sorted()
-        let shown = store.products.filter { p in
-            (cat == "Tất cả" || (p.categories ?? []).contains { $0.name == cat }) &&
-            (q.isEmpty || p.code.localizedCaseInsensitiveContains(q) || p.name.localizedCaseInsensitiveContains(q))
-        }
+        let shown = filtered()
         NavigationStack {
             Group {
                 if grid {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                StatusRow(progress: store.progress)
-                Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
-                    .pickerStyle(.navigationLink)
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 10)], spacing: 16) {
                                 ForEach(shown) { p in
-                                    NavigationLink { Detail(p: p) } label: {
+                                    NavigationLink { Detail(first: p) } label: {
                                         VStack(spacing: 4) {
                                             Thumb(url: p.cover).frame(height: 140)
                                             Text(p.code).font(.subheadline.bold()).foregroundStyle(.primary)
@@ -360,11 +405,8 @@ struct Home: View {
                     }
                 } else {
                     List {
-                StatusRow(progress: store.progress)
-                Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
-                    .pickerStyle(.navigationLink)
                 ForEach(shown) { p in
-                    NavigationLink { Detail(p: p) } label: {
+                    NavigationLink { Detail(first: p) } label: {
                         HStack {
                             Thumb(url: p.cover).frame(width: 64, height: 80)
                             VStack(alignment: .leading) {
@@ -378,6 +420,24 @@ struct Home: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .top) {
+                VStack(spacing: 4) {
+                    StatusRow(progress: store.progress)
+                    HStack {
+                        Menu {
+                            Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
+                        } label: { Label(cat, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1) }
+                        Spacer()
+                        Menu {
+                            Picker("Sắp xếp", selection: $sort) {
+                                Text("Mới nhất").tag(0)
+                                Text("Giá thấp → cao").tag(1)
+                                Text("Giá cao → thấp").tag(2)
+                            }
+                        } label: { Label(["Mới nhất", "Giá tăng", "Giá giảm"][sort], systemImage: "arrow.up.arrow.down") }
+                    }
+                }.padding(.horizontal).padding(.vertical, 8).background(.bar)
+            }
             .navigationTitle("\(shown.count) mẫu")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $q, placement: .navigationBarDrawer(displayMode: .always), prompt: "Gõ mã, ví dụ 386")
@@ -387,10 +447,13 @@ struct Home: View {
                         Image(systemName: grid ? "list.bullet" : "square.grid.3x3")
                     }
                 }
+                ToolbarItem(placement: .navigationBarLeading) {
+                    NavigationLink { PhotoSearch() } label: { Image(systemName: "camera.viewfinder") }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                 Menu("Cập nhật") {
                     Button("Tải mẫu mới") { Task { await store.update(full: false) } }
-                    Button("Làm mới tồn kho (lâu hơn)") { Task { await store.update(full: true) } }
+                    Button("Làm mới tất cả: giá, màu, tồn (lâu)") { Task { await store.update(full: true) } }
                     Picker("Ảnh tải sẵn", selection: $limit) {
                         Text("4 ảnh mỗi màu").tag(4)
                         Text("Tất cả các góc (rất nặng)").tag(99)
@@ -399,6 +462,7 @@ struct Home: View {
                 }
             }
         }
+        .environmentObject(store)
     }
 }
 
