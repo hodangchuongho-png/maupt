@@ -1,0 +1,12 @@
+workflows:
+  ios:
+    name: Build IPA
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - brew install xcodegen && xcodegen
+      - xcodebuild -project MauPT.xcodeproj -target MauPT -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO SYMROOT=$PWD/out build
+      - mkdir Payload && cp -r out/Release-iphoneos/MauPT.app Payload/ && zip -r MauPT.ipa Payload
+    artifacts:
+      - MauPT.ipa
