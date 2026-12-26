@@ -1,0 +1,14 @@
+name: Build IPA
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - run: xcodebuild -project MauPT.xcodeproj -target MauPT -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO SYMROOT=$PWD/out build
+      - run: mkdir Payload && cp -r out/Release-iphoneos/MauPT.app Payload/ && zip -r MauPT.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MauPT
+          path: MauPT.ipa
