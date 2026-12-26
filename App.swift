@@ -10,7 +10,7 @@ struct Item: Codable {
     let primaryMedia: Media?
     var stamp: String { "\(price ?? 0)|\(colorCount ?? 0)|\((sizes ?? []).joined())|\(primaryMedia?.url ?? "")" }
 }
-struct Media: Codable { let url: String; let altText: String?; let position: Int? }
+struct Media: Codable { let url: String; let fileName: String?; let altText: String?; let position: Int? }
 struct Variant: Codable { let colorCode: String; let colorName: String; let sizeName: String; let availableQuantity: Int? }
 struct Cat: Codable { let name: String }
 struct Chart: Codable { let headers: [String]; let rows: [[String]] }
@@ -26,16 +26,22 @@ struct Product: Codable, Identifiable {
         for v in variants where !seen.contains(v.colorName) { seen.append(v.colorName) }
         return seen
     }
-    // Ảnh đầu tiên của mỗi màu
-    func image(_ color: String) -> String? {
-        let m = media.sorted { ($0.position ?? 0) < ($1.position ?? 0) }
-        return (m.first { ($0.altText ?? "").hasSuffix("– " + color) } ?? m.first)?.url
+    // Mọi ảnh của một màu, nhận theo mã màu trong tên file
+    func pictures(_ color: String) -> [String] {
+        let code = variants.first { $0.colorName == color }?.colorCode ?? "?"
+        return media.filter {
+            ($0.fileName ?? $0.url).contains("-\(code)-") || ($0.altText ?? "").hasSuffix("– " + color)
+        }
+        .sorted { ($0.position ?? 0) < ($1.position ?? 0) }
+        .map(\.url)
     }
-    var images: [String] {
-        var a = colors.compactMap { image($0) }
+    func wanted(_ limit: Int) -> [String] {
+        var a = colors.flatMap { Array(pictures($0).prefix(limit)) }
+        if a.isEmpty { a = media.prefix(limit).map(\.url) }
         if sharedSizeChart == nil, let s = sizeGuideImageUrl { a.append(s) }
         return a
     }
+    var cover: String? { colors.lazy.compactMap { pictures($0).first }.first ?? media.first?.url }
 }
 
 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -57,14 +63,14 @@ func get(_ s: String) async throws -> Data {
     throw last
 }
 
-// Tải ảnh và thu nhỏ còn tối đa 900px
+// Tải ảnh và thu nhỏ còn tối đa 1600px
 func saveImage(_ url: String) async throws {
     let file = local(url)
     if FileManager.default.fileExists(atPath: file.path) { return }
     let data = try await get(url)
     let opt = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                kCGImageSourceCreateThumbnailWithTransform: true,
-               kCGImageSourceThumbnailMaxPixelSize: 900] as CFDictionary
+               kCGImageSourceThumbnailMaxPixelSize: 1600] as CFDictionary
     guard let src = CGImageSourceCreateWithData(data as CFData, nil),
           let img = CGImageSourceCreateThumbnailAtIndex(src, 0, opt),
           let jpg = UIImage(cgImage: img).jpegData(compressionQuality: 0.8) else { return }
@@ -115,7 +121,10 @@ func saveImage(_ url: String) async throws {
                 items += try await list("category=LEGACY_TAT_CA_SAN_PHAM_NU&")
             }
             order = items.map(\.code)
-            let todo = items.filter { full || db[$0.code]?.stamp != $0.stamp }
+            let saved = UserDefaults.standard.integer(forKey: "limit")
+            let limit = saved == 0 ? 4 : saved
+            let tag = "|v2|\(limit)"
+            let todo = items.filter { full || db[$0.code]?.stamp != $0.stamp + tag }
             var done = 0, failed = 0
             for start in stride(from: 0, to: todo.count, by: 3) {
                 await withTaskGroup(of: Product?.self) { g in
@@ -123,9 +132,9 @@ func saveImage(_ url: String) async throws {
                         g.addTask {
                             do {
                                 var p = try JSONDecoder().decode(Product.self, from: await get("\(API)/\(item.code)"))
-                                for u in p.images { try await saveImage(u) }
+                                for u in p.wanted(limit) { try await saveImage(u) }
                                 p.price = item.price
-                                p.stamp = item.stamp
+                                p.stamp = item.stamp + tag
                                 return p
                             } catch { return nil }
                         }
@@ -157,14 +166,96 @@ struct Pic: View {
 
 func money(_ p: Double?) -> String { p.map { "\(Int($0).formatted()) đ" } ?? "" }
 
+// Ảnh phóng to: chụm 2 ngón hoặc chạm 2 lần
+struct Zoom: UIViewRepresentable {
+    let url: String
+    final class Box: UIScrollView, UIScrollViewDelegate {
+        let pic = UIImageView()
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if zoomScale == 1 { pic.frame = bounds; contentSize = bounds.size }
+        }
+        func viewForZooming(in s: UIScrollView) -> UIView? { pic }
+        @objc func double(_ g: UITapGestureRecognizer) {
+            if zoomScale > 1 { setZoomScale(1, animated: true); return }
+            let p = g.location(in: pic)
+            let w = bounds.width / 3, h = bounds.height / 3
+            zoom(to: CGRect(x: p.x - w / 2, y: p.y - h / 2, width: w, height: h), animated: true)
+        }
+    }
+    func makeUIView(context: Context) -> Box {
+        let box = Box()
+        box.delegate = box
+        box.maximumZoomScale = 6
+        box.pic.contentMode = .scaleAspectFit
+        box.pic.image = UIImage(contentsOfFile: local(url).path)
+        box.addSubview(box.pic)
+        let tap = UITapGestureRecognizer(target: box, action: #selector(Box.double(_:)))
+        tap.numberOfTapsRequired = 2
+        box.addGestureRecognizer(tap)
+        return box
+    }
+    func updateUIView(_ box: Box, context: Context) {}
+}
+
+struct Viewer: View {
+    let urls: [String]
+    @State var current: String
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            TabView(selection: $current) {
+                ForEach(urls, id: \.self) { Zoom(url: $0).tag($0) }
+            }
+            .tabViewStyle(.page)
+            Button { dismiss() } label: {
+                Image(systemName: "xmark.circle.fill").font(.largeTitle).foregroundStyle(.white, .gray)
+            }.padding()
+        }
+    }
+}
+
+struct Shot: Identifiable { let id: String }
+
 struct Detail: View {
     let p: Product
     @State private var color = ""
+    @State private var loading = false
+    @State private var note = ""
+    @State private var shot: Shot?
     var body: some View {
         let c = color.isEmpty ? (p.colors.first ?? "") : color
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Pic(url: p.image(c)).frame(maxWidth: .infinity, minHeight: 300)
+                let all = p.pictures(c)
+                let have = all.filter { FileManager.default.fileExists(atPath: local($0).path) }
+                if have.isEmpty {
+                    Text("Chưa có ảnh màu này trong máy").foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 300)
+                } else {
+                    TabView {
+                        ForEach(have, id: \.self) { u in
+                            Pic(url: u).onTapGesture { shot = Shot(id: u) }
+                        }
+                    }
+                    .tabViewStyle(.page)
+                    .indexViewStyle(.page(backgroundDisplayMode: .always))
+                    .frame(height: 440).id(c)
+                    Text("\(have.count)/\(all.count) ảnh. Vuốt ngang để xem, chạm ảnh để zoom").font(.caption)
+                }
+                if have.count < all.count {
+                    Button(loading ? "Đang tải…" : "Tải đủ ảnh màu này") {
+                        loading = true
+                        Task {
+                            var failed = 0
+                            for u in all { do { try await saveImage(u) } catch { failed += 1 } }
+                            note = failed > 0 ? "Lỗi \(failed) ảnh, kiểm tra mạng rồi bấm lại" : ""
+                            loading = false
+                        }
+                    }.disabled(loading)
+                    Text(note).font(.caption)
+                }
                 Text(p.name).font(.headline)
                 Text(money(p.price)).font(.title2.bold())
                 Text("Màu (\(p.colors.count))").font(.headline)
@@ -192,6 +283,10 @@ struct Detail: View {
                 }
             }.padding()
         }.navigationTitle(p.code)
+        .fullScreenCover(item: $shot) { s in
+            Viewer(urls: p.pictures(color.isEmpty ? (p.colors.first ?? "") : color)
+                .filter { FileManager.default.fileExists(atPath: local($0).path) }, current: s.id)
+        }
     }
 }
 
@@ -199,6 +294,7 @@ struct Home: View {
     @StateObject private var store = Store()
     @State private var q = ""
     @State private var cat = "Tất cả"
+    @AppStorage("limit") private var limit = 4
     var body: some View {
         let cats = ["Tất cả"] + Set(store.products.flatMap { ($0.categories ?? []).map(\.name) }).sorted()
         let shown = store.products.filter { p in
@@ -212,7 +308,7 @@ struct Home: View {
                 ForEach(shown) { p in
                     NavigationLink { Detail(p: p) } label: {
                         HStack {
-                            Pic(url: p.images.first).frame(width: 64, height: 80)
+                            Pic(url: p.cover).frame(width: 64, height: 80)
                             VStack(alignment: .leading) {
                                 Text(p.code).font(.headline)
                                 Text(p.name).font(.caption).lineLimit(2)
@@ -223,11 +319,16 @@ struct Home: View {
                 }
             }
             .navigationTitle("\(shown.count) mẫu")
+            .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $q, placement: .navigationBarDrawer(displayMode: .always), prompt: "Gõ mã, ví dụ 386")
             .toolbar {
                 Menu("Cập nhật") {
                     Button("Tải mẫu mới") { Task { await store.update(full: false) } }
                     Button("Làm mới tồn kho (lâu hơn)") { Task { await store.update(full: true) } }
+                    Picker("Ảnh tải sẵn", selection: $limit) {
+                        Text("4 ảnh mỗi màu").tag(4)
+                        Text("Tất cả các góc (rất nặng)").tag(99)
+                    }
                 }.disabled(store.busy)
             }
         }
