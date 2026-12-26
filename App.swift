@@ -41,7 +41,9 @@ struct Product: Codable, Identifiable {
         if sharedSizeChart == nil, let s = sizeGuideImageUrl { a.append(s) }
         return a
     }
-    var cover: String? { colors.lazy.compactMap { pictures($0).first }.first ?? media.first?.url }
+    var cover: String? {
+        media.map(\.url).first { FileManager.default.fileExists(atPath: local($0).path) }
+    }
 }
 
 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -77,9 +79,18 @@ func saveImage(_ url: String) async throws {
     try jpg.write(to: file, options: .atomic)
 }
 
+@MainActor final class SyncProgress: ObservableObject { @Published var text = "" }
+
+struct StatusRow: View {
+    @ObservedObject var progress: SyncProgress
+    var body: some View {
+        if !progress.text.isEmpty { Text(progress.text).font(.footnote) }
+    }
+}
+
 @MainActor final class Store: ObservableObject {
+    let progress = SyncProgress()
     @Published var products: [Product] = []
-    @Published var status = ""
     @Published var busy = false
     private var db: [String: Product] = [:]
     private var order: [String] = UserDefaults.standard.stringArray(forKey: "order") ?? []
@@ -104,7 +115,7 @@ func saveImage(_ url: String) async throws {
         while true {
             let p = try JSONDecoder().decode(Page.self, from: await get("\(API)?\(query)page=\(page)&pageSize=24&sort=newest"))
             all += p.items
-            status = "Đang đọc danh sách: \(all.count)/\(p.totalItems)"
+            progress.text = "Đang đọc danh sách: \(all.count)/\(p.totalItems)"
             if p.items.isEmpty || all.count >= p.totalItems { return all }
             page += 1
         }
@@ -142,14 +153,14 @@ func saveImage(_ url: String) async throws {
                     for await p in g {
                         done += 1
                         if let p { db[p.code] = p } else { failed += 1 }
-                        status = "Đang tải \(done)/\(todo.count) mẫu (lỗi \(failed))"
+                        progress.text = "Đang tải \(done)/\(todo.count) mẫu (lỗi \(failed))"
                     }
                 }
-                if start % 30 == 0 { save() }
+                if start % 150 == 0 { save() }
             }
-            status = "Xong. Mới/đổi: \(todo.count - failed), lỗi: \(failed)"
+            progress.text = "Xong. Mới/đổi: \(todo.count - failed), lỗi: \(failed)"
                 + (failed > 0 ? ". Bấm Cập nhật để tải lại mẫu lỗi." : "")
-        } catch { status = "Không tải được. Kiểm tra mạng rồi bấm lại." }
+        } catch { progress.text = "Không tải được. Kiểm tra mạng rồi bấm lại." }
     }
 }
 
@@ -303,8 +314,9 @@ struct Home: View {
         }
         NavigationStack {
             List {
-                if !store.status.isEmpty { Text(store.status).font(.footnote) }
-                Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0) } }
+                StatusRow(progress: store.progress)
+                Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
+                    .pickerStyle(.navigationLink)
                 ForEach(shown) { p in
                     NavigationLink { Detail(p: p) } label: {
                         HStack {

@@ -5,6 +5,10 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - |
+        D=Assets.xcassets/AppIcon.appiconset
+        mkdir -p $D && cp icon.png $D/
+        echo '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > $D/Contents.json
       - brew install xcodegen && xcodegen
       - xcodebuild -project MauPT.xcodeproj -target MauPT -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO SYMROOT=$PWD/out build
       - mkdir Payload && cp -r out/Release-iphoneos/MauPT.app Payload/ && zip -r MauPT.ipa Payload
