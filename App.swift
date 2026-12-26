@@ -229,6 +229,30 @@ struct Viewer: View {
 
 struct Shot: Identifiable { let id: String }
 
+// Ảnh nhỏ cho danh sách và lưới, giúp cuộn mượt
+let thumbs = NSCache<NSString, UIImage>()
+struct Thumb: View {
+    let url: String?
+    var body: some View {
+        if let img = load() {
+            Image(uiImage: img).resizable().scaledToFit()
+        } else {
+            Image(systemName: "photo").foregroundStyle(.secondary)
+        }
+    }
+    func load() -> UIImage? {
+        guard let url else { return nil }
+        if let c = thumbs.object(forKey: url as NSString) { return c }
+        let opt = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                   kCGImageSourceThumbnailMaxPixelSize: 500] as CFDictionary
+        guard let src = CGImageSourceCreateWithURL(local(url) as CFURL, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opt) else { return nil }
+        let img = UIImage(cgImage: cg)
+        thumbs.setObject(img, forKey: url as NSString)
+        return img
+    }
+}
+
 struct Detail: View {
     let p: Product
     @State private var color = ""
@@ -306,6 +330,7 @@ struct Home: View {
     @State private var q = ""
     @State private var cat = "Tất cả"
     @AppStorage("limit") private var limit = 4
+    @AppStorage("grid") private var grid = false
     var body: some View {
         let cats = ["Tất cả"] + Set(store.products.flatMap { ($0.categories ?? []).map(\.name) }).sorted()
         let shown = store.products.filter { p in
@@ -313,14 +338,35 @@ struct Home: View {
             (q.isEmpty || p.code.localizedCaseInsensitiveContains(q) || p.name.localizedCaseInsensitiveContains(q))
         }
         NavigationStack {
-            List {
+            Group {
+                if grid {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                StatusRow(progress: store.progress)
+                Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
+                    .pickerStyle(.navigationLink)
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 10)], spacing: 16) {
+                                ForEach(shown) { p in
+                                    NavigationLink { Detail(p: p) } label: {
+                                        VStack(spacing: 4) {
+                                            Thumb(url: p.cover).frame(height: 140)
+                                            Text(p.code).font(.subheadline.bold()).foregroundStyle(.primary)
+                                            Text(money(p.price)).font(.caption).foregroundStyle(.secondary)
+                                        }.frame(maxWidth: .infinity)
+                                    }.buttonStyle(.plain)
+                                }
+                            }
+                        }.padding(.horizontal)
+                    }
+                } else {
+                    List {
                 StatusRow(progress: store.progress)
                 Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
                     .pickerStyle(.navigationLink)
                 ForEach(shown) { p in
                     NavigationLink { Detail(p: p) } label: {
                         HStack {
-                            Pic(url: p.cover).frame(width: 64, height: 80)
+                            Thumb(url: p.cover).frame(width: 64, height: 80)
                             VStack(alignment: .leading) {
                                 Text(p.code).font(.headline)
                                 Text(p.name).font(.caption).lineLimit(2)
@@ -329,11 +375,19 @@ struct Home: View {
                         }
                     }
                 }
+                    }
+                }
             }
             .navigationTitle("\(shown.count) mẫu")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $q, placement: .navigationBarDrawer(displayMode: .always), prompt: "Gõ mã, ví dụ 386")
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { grid.toggle() } label: {
+                        Image(systemName: grid ? "list.bullet" : "square.grid.3x3")
+                    }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
                 Menu("Cập nhật") {
                     Button("Tải mẫu mới") { Task { await store.update(full: false) } }
                     Button("Làm mới tồn kho (lâu hơn)") { Task { await store.update(full: true) } }
@@ -342,6 +396,7 @@ struct Home: View {
                         Text("Tất cả các góc (rất nặng)").tag(99)
                     }
                 }.disabled(store.busy)
+                }
             }
         }
     }
