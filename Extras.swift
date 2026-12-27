@@ -79,7 +79,7 @@ extension Store {
     func delete(_ codes: [String]) {
         lighten(codes)
         for c in codes {
-            if let p = db[c] { for u in p.images { try? FileManager.default.removeItem(at: local(u)) } }
+            if let p = db[c] { for u in p.media.map(\.url) + [p.sizeGuideImageUrl].compactMap({ $0 }) { try? FileManager.default.removeItem(at: local(u)) } }
             db[c] = nil
         }
         save()
