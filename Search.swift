@@ -23,9 +23,14 @@ func regions(_ img: CGImage) -> [CGImage] {
     if let c = part(img, CGRect(x: 0.15, y: 0.2, width: 0.7, height: 0.6)) { a.append(c) }
     let r = VNDetectFaceRectanglesRequest()
     try? VNImageRequestHandler(cgImage: img).perform([r])
-    if let f = r.results?.first?.boundingBox,
-       let c = part(img, CGRect(x: f.midX - f.width * 1.8, y: 1 - f.minY + f.height * 0.2,
-                                width: f.width * 3.6, height: f.height * 3.5)) { a.append(c) }
+    if let f = r.results?.first?.boundingBox {
+        let chin = 1 - f.minY
+        // Thân trên (áo) và phần dưới (quần, váy)
+        for box in [CGRect(x: f.midX - f.width * 1.8, y: chin + f.height * 0.2, width: f.width * 3.6, height: f.height * 3.5),
+                    CGRect(x: f.midX - f.width * 2.5, y: chin + f.height * 3, width: f.width * 5, height: f.height * 7)] {
+            if let c = part(img, box) { a.append(c) }
+        }
+    } else if let c = part(img, CGRect(x: 0.1, y: 0.45, width: 0.8, height: 0.55)) { a.append(c) }
     return a
 }
 
@@ -37,31 +42,55 @@ func search(_ input: [CGImage], _ products: [Product], _ report: @escaping (Stri
         try? NSKeyedArchiver.archivedData(withRootObject: cache as NSDictionary, requiringSecureCoding: true).write(to: printFile)
     }
     let queries = input.compactMap { featurePrint($0) }
-    var scores: [String: Float] = [:]
+    var scores = queries.map { _ in [String: Float]() }
+    var same: [String: Float] = [:]
     var added = 0
+    func stored(_ key: String, _ url: String, _ crop: Bool) -> VNFeaturePrintObservation? {
+        if let fp = cache[key] { return fp }
+        guard var img = UIImage(contentsOfFile: local(url).path)?.cgImage else { return nil }
+        if crop, let mid = part(img, CGRect(x: 0.12, y: 0.15, width: 0.76, height: 0.7)) { img = mid }
+        guard let fp = featurePrint(img) else { return nil }
+        cache[key] = fp
+        added += 1
+        if added % 500 == 0 { save() }
+        return fp
+    }
     for (n, p) in products.enumerated() {
         for color in p.colors {
-            guard let url = p.pictures(color).first else { continue }
-            autoreleasepool {
-                if cache[url] == nil,
-                   let img = UIImage(contentsOfFile: local(url).path)?.cgImage,
-                   let mid = part(img, CGRect(x: 0.12, y: 0.15, width: 0.76, height: 0.7)),
-                   let fp = featurePrint(mid) {
-                    cache[url] = fp
-                    added += 1
-                    if added % 500 == 0 { save() }
-                }
-                guard let fp = cache[url] else { return }
-                for q in queries {
-                    var d: Float = 0
-                    if (try? q.computeDistance(&d, to: fp)) != nil { scores[p.code] = min(d, scores[p.code] ?? .greatestFiniteMagnitude) }
+            // So với MỌI ảnh đã tải, kể cả ảnh người mẫu
+            for (k, url) in p.pictures(color).enumerated() {
+                autoreleasepool {
+                    var prints: [VNFeaturePrintObservation] = []
+                    if let full = stored("full|" + url, url, false) {
+                        prints.append(full)
+                        var d: Float = 0
+                        if let q = queries.first, (try? q.computeDistance(&d, to: full)) != nil {
+                            same[p.code] = min(d, same[p.code] ?? d)
+                        }
+                    }
+                    if k == 0, let mid = stored(url, url, true) { prints.append(mid) }
+                    for fp in prints {
+                        for (i, q) in queries.enumerated() {
+                            var d: Float = 0
+                            if (try? q.computeDistance(&d, to: fp)) != nil { scores[i][p.code] = min(d, scores[i][p.code] ?? d) }
+                        }
+                    }
                 }
             }
         }
         if n % 20 == 0 { report("Đang so hình: \(n)/\(products.count) mẫu (lần đầu lâu hơn)") }
     }
     if added > 0 { save() }
-    return scores.sorted { $0.value < $1.value }.prefix(20).map(\.key)
+    // Ảnh trùng lên đầu, sau đó lấy luân phiên kết quả từng vùng (áo, quần...)
+    var out = same.filter { $0.value < 0.2 }.sorted { $0.value < $1.value }.map(\.key)
+    var seen = Set(out)
+    let ranked = scores.map { $0.sorted { $0.value < $1.value }.prefix(30).map(\.key) }
+    for r in 0..<30 {
+        for list in ranked where r < list.count && out.count < 30 {
+            if seen.insert(list[r]).inserted { out.append(list[r]) }
+        }
+    }
+    return out
 }
 
 struct PhotoSearch: View {
