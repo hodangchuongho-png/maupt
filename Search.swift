@@ -159,7 +159,13 @@ func plain(_ t: String) -> [String] {
         .split { !$0.isLetter && !$0.isNumber }.map(String.init)
 }
 let textCache = NSCache<NSString, NSString>()
-func matches(_ p: Product, _ q: String, _ tags: String) -> Bool {
+func matches(_ p: Product, _ q: String, _ tags: String, _ note: String) -> Bool {
+    // Gõ có dấu thì tìm đúng dấu trong tên và chú thích
+    let typed = q.lowercased().precomposedStringWithCanonicalMapping
+    if typed.folding(options: .diacriticInsensitive, locale: nil) != typed {
+        let hay = " " + (p.name + " " + note).lowercased().precomposedStringWithCanonicalMapping
+        return typed.split(separator: " ").allSatisfy { hay.contains(" " + $0) }
+    }
     let key = p.code as NSString
     let base: String
     if let c = textCache.object(forKey: key) { base = c as String } else {
@@ -221,8 +227,20 @@ extension Store {
         }
         tags = all
         UserDefaults.standard.set(all, forKey: "tags")
-        progress.text = "AI đã xem xong. Gõ vào ô tìm kiếm, ví dụ: xe hơi"
+        progress.text = ""
         UIApplication.shared.isIdleTimerDisabled = false
         busy = false
     }
+}
+
+func readText(_ urls: [String]) -> String {
+    var found: [String] = []
+    for url in urls.prefix(4) {
+        guard let img = UIImage(contentsOfFile: local(url).path)?.cgImage else { continue }
+        let r = VNRecognizeTextRequest()
+        r.recognitionLevel = .accurate
+        try? VNImageRequestHandler(cgImage: img).perform([r])
+        for o in r.results ?? [] { if let s = o.topCandidates(1).first?.string, !found.contains(s) { found.append(s) } }
+    }
+    return found.joined(separator: " ")
 }

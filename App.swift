@@ -8,6 +8,7 @@ struct Page: Codable { let items: [Item]; let totalItems: Int }
 struct Item: Codable {
     let code: String; let price: Double?; let colorCount: Int?; let sizes: [String]?
     let primaryMedia: Media?
+    let canSell: Bool?; let comparePrice: Double?; let discountPercent: Double?; let saleEndsUtc: String?; let colors: [Hex]?
     var stamp: String { "\(price ?? 0)|\(colorCount ?? 0)|\((sizes ?? []).joined())|\(primaryMedia?.url ?? "")" }
 }
 struct Media: Codable { let url: String; let fileName: String?; let altText: String?; let position: Int? }
@@ -86,17 +87,27 @@ func saveImage(_ url: String) async throws {
 struct StatusRow: View {
     @ObservedObject var progress: SyncProgress
     var body: some View {
-        if !progress.text.isEmpty { Text(progress.text).font(.footnote) }
+        if !progress.text.isEmpty {
+            Text(progress.text).font(.footnote).task(id: progress.text) {
+                if progress.text.hasPrefix("Xong"), (try? await Task.sleep(nanoseconds: 5_000_000_000)) != nil { progress.text = "" }
+            }
+        }
     }
 }
 
 @MainActor final class Store: ObservableObject {
     let progress = SyncProgress()
+    @Published var info: [String: Info] = (try? JSONDecoder().decode([String: Info].self, from: Data(contentsOf: docs.appendingPathComponent("info.json")))) ?? [:]
+    @Published var notes = UserDefaults.standard.dictionary(forKey: "notes") as? [String: String] ?? [:]
+    func setNote(_ code: String, _ text: String) {
+        notes[code] = text.isEmpty ? nil : text
+        UserDefaults.standard.set(notes, forKey: "notes")
+    }
     @Published var tags = UserDefaults.standard.dictionary(forKey: "tags") as? [String: String] ?? [:]
     @Published var products: [Product] = []
     @Published var busy = false
-    private var db: [String: Product] = [:]
-    private var order: [String] = UserDefaults.standard.stringArray(forKey: "order") ?? []
+    var db: [String: Product] = [:]
+    var order: [String] = UserDefaults.standard.stringArray(forKey: "order") ?? []
     private let file = docs.appendingPathComponent("db.json")
 
     init() {
@@ -148,7 +159,8 @@ struct StatusRow: View {
         return (p, bad)
     }
     func refresh(_ code: String) async -> String {
-        let (p, bad) = await fetch(code, nil, limit, nil)
+        let (p, bad) = await fetch(code, nil, lightCodes.contains(code) ? 1 : limit, nil)
+        if let r = try? await page("q=\(code)&", 1) { remember(r.items.filter { $0.code == code }) }
         guard let p else { return "Không cập nhật được, kiểm tra mạng" }
         db[code] = p
         save()
@@ -165,19 +177,27 @@ struct StatusRow: View {
                 items = try await list("category=LEGACY_TAT_CA_SAN_PHAM_NAM&")
                 items += try await list("category=LEGACY_TAT_CA_SAN_PHAM_NU&")
             }
+            UserDefaults.standard.set(items.map(\.code), forKey: "listed")
+            progress.text = "Đang tìm mẫu hết hàng…"
+            let out = await soldOut(items)
+            items += out
+            remember(items)
+            UserDefaults.standard.set(items.map(\.code), forKey: "listed")
             order = items.map(\.code)
+            let light = lightCodes.union(out.map(\.code))
             let limit = self.limit
             for i in items { db[i.code]?.price = i.price }
             let todo = items.filter { i in
                 guard !full, let p = db[i.code] else { return true }
-                return p.wanted(limit).contains { !FileManager.default.fileExists(atPath: local($0).path) }
+                return p.wanted(light.contains(i.code) ? 1 : limit).contains { !FileManager.default.fileExists(atPath: local($0).path) }
             }
             var done = 0, failed = 0, missing = 0
             for start in stride(from: 0, to: todo.count, by: 4) {
                 await withTaskGroup(of: (Product?, Int).self) { g in
                     for item in todo[start..<min(start + 4, todo.count)] {
                         let old = full ? nil : db[item.code]
-                        g.addTask { await self.fetch(item.code, old, limit, item.price) }
+                        let n = light.contains(item.code) ? 1 : limit
+                        g.addTask { await self.fetch(item.code, old, n, item.price) }
                     }
                     for await (p, bad) in g {
                         done += 1
@@ -315,6 +335,7 @@ struct Detail: View {
                 if have.count < all.count {
                     Button(loading ? "Đang tải…" : "Tải đủ ảnh màu này") {
                         loading = true
+                        lightCodes.remove(p.code)
                         Task {
                             var failed = 0
                             for u in all { do { try await saveImage(u) } catch { failed += 1 } }
@@ -326,6 +347,8 @@ struct Detail: View {
                 }
                 Text(p.name).font(.headline)
                 Text(money(p.price)).font(.title2.bold())
+                Badge(code: p.code)
+                if let n = store.notes[p.code] { Text("Chú thích: \(n)").font(.subheadline) }
                 if !result.isEmpty { Text(result).font(.footnote) }
                 if let d = p.updated { Text("Cập nhật lúc \(d.formatted(date: .numeric, time: .shortened))").font(.caption).foregroundStyle(.secondary) }
                 Text("Màu (\(p.colors.count))").font(.headline)
@@ -353,12 +376,7 @@ struct Detail: View {
                 }
             }.padding()
         }.navigationTitle(p.code)
-        .toolbar {
-            Button(syncing ? "Đang tải…" : "Cập nhật") {
-                syncing = true
-                Task { result = await store.refresh(first.code); syncing = false }
-            }.disabled(syncing || store.busy)
-        }
+        .modifier(Actions(p: p, color: color.isEmpty ? (p.colors.first ?? "") : color, result: $result))
         .fullScreenCover(item: $shot) { s in
             Viewer(urls: p.pictures(color.isEmpty ? (p.colors.first ?? "") : color)
                 .filter { FileManager.default.fileExists(atPath: local($0).path) }, current: s.id)
@@ -373,15 +391,20 @@ struct Home: View {
     @AppStorage("limit") private var limit = 4
     @AppStorage("grid") private var grid = false
     @State private var sort = 0
+    @State private var managing = false
     func norm(_ t: String) -> String { t.uppercased().filter { $0.isLetter || $0.isNumber } }
     func filtered() -> [Product] {
         var a = store.products.filter { p in cat == "Tất cả" || (p.categories ?? []).contains { $0.name == cat } }
         let k = norm(q)
         if !k.isEmpty {
             let byCode = a.filter { k.first!.isNumber ? norm($0.code).contains(k) : norm($0.code).hasPrefix(k) }
-            a = byCode.isEmpty ? a.filter { matches($0, q, store.tags[$0.code] ?? "") } : byCode
+            let found = Set(byCode.map(\.code))
+            a = byCode + a.filter { !found.contains($0.code) && matches($0, q, (store.notes[$0.code] ?? "") + " " + (store.tags[$0.code] ?? ""), store.notes[$0.code] ?? "") }
         }
-        if sort != 0 { a.sort { sort == 1 ? ($0.price ?? 0) < ($1.price ?? 0) : ($0.price ?? 0) > ($1.price ?? 0) } }
+        if sort == 1 || sort == 2 { a.sort { sort == 1 ? ($0.price ?? 0) < ($1.price ?? 0) : ($0.price ?? 0) > ($1.price ?? 0) } }
+        if sort == 3 { a.reverse() }
+        if sort == 4 { a = a.filter { store.info[$0.code]?.onSale == true } }
+        if sort == 5 { a = a.filter { store.info[$0.code]?.canSell == false } }
         return a
     }
     var body: some View {
@@ -399,6 +422,7 @@ struct Home: View {
                                             Thumb(url: p.cover).frame(height: 140)
                                             Text(p.code).font(.subheadline.bold()).foregroundStyle(.primary)
                                             Text(money(p.price)).font(.caption).foregroundStyle(.secondary)
+                                            Badge(code: p.code)
                                         }.frame(maxWidth: .infinity)
                                     }.buttonStyle(.plain)
                                 }
@@ -415,6 +439,7 @@ struct Home: View {
                                 Text(p.code).font(.headline)
                                 Text(p.name).font(.caption).lineLimit(2)
                                 Text(money(p.price)).font(.subheadline)
+                                Badge(code: p.code)
                             }
                         }
                     }
@@ -435,9 +460,13 @@ struct Home: View {
                                 Text("Mới nhất").tag(0)
                                 Text("Giá thấp → cao").tag(1)
                                 Text("Giá cao → thấp").tag(2)
+                                Text("Cũ nhất").tag(3)
+                                Text("Đang giảm giá").tag(4)
+                                Text("Đã hết hàng").tag(5)
                             }
-                        } label: { Label(["Mới nhất", "Giá tăng", "Giá giảm"][sort], systemImage: "arrow.up.arrow.down") }
+                        } label: { Label(["Mới nhất", "Giá tăng", "Giá giảm", "Cũ nhất", "Giảm giá", "Hết hàng"][sort], systemImage: "arrow.up.arrow.down") }
                     }
+                    if !q.isEmpty { Button("Tìm \"\(q)\" trên web") { Task { await store.webSearch(q) } }.disabled(store.busy) }
                 }.padding(.horizontal).padding(.vertical, 8).background(.bar)
             }
             .navigationTitle("\(shown.count) mẫu")
@@ -456,6 +485,7 @@ struct Home: View {
                 Menu("Cập nhật") {
                     Button("Tải mẫu mới") { Task { await store.update(full: false) } }
                     Button("Làm mới tất cả: giá, màu, tồn (lâu)") { Task { await store.update(full: true) } }
+                    Button("Dọn dẹp, dung lượng") { managing = true }
                     Button("Nhận diện hình in (AI)") { Task { await store.scan() } }
                     Picker("Ảnh tải sẵn", selection: $limit) {
                         Text("4 ảnh mỗi màu").tag(4)
@@ -465,6 +495,7 @@ struct Home: View {
                 }
             }
         }
+        .sheet(isPresented: $managing) { Manage(list: filtered()).environmentObject(store) }
         .environmentObject(store)
     }
 }

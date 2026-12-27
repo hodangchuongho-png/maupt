@@ -6,7 +6,7 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "16.0"
-    sources: [App.swift, Search.swift, Assets.xcassets]
+    sources: [App.swift, Search.swift, Extras.swift, Assets.xcassets]
     settings:
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
@@ -14,3 +14,4 @@ targets:
       properties:
         CFBundleDisplayName: PT2000 GROUP
         UILaunchScreen: {}
+        NSPhotoLibraryAddUsageDescription: Lưu ảnh mẫu kèm giá vào thư viện ảnh
