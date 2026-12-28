@@ -244,3 +244,121 @@ struct Manage: View {
         }
     }
 }
+
+// Lọc màu theo nhóm
+let families = ["Đen", "Trắng", "Xanh", "Đỏ", "Nâu", "Xám", "Hồng", "Vàng", "Cam", "Tím", "Be", "Kem"]
+func family(_ name: String) -> String {
+    let words = name.lowercased().split(separator: " ").map(String.init)
+    if words.first == "phối" { return "Phối màu" }
+    for w in words { if let f = families.first(where: { $0.lowercased() == w }) { return f } }
+    return "Khác"
+}
+func dot(_ hex: String?) -> UIImage {
+    let v = UInt32((hex ?? "").dropFirst(), radix: 16) ?? 0xBBBBBB
+    let color = UIColor(red: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    return UIGraphicsImageRenderer(size: CGSize(width: 18, height: 18)).image { c in
+        color.setFill()
+        UIColor.gray.setStroke()
+        c.cgContext.fillEllipse(in: CGRect(x: 1, y: 1, width: 16, height: 16))
+        c.cgContext.strokeEllipse(in: CGRect(x: 1, y: 1, width: 16, height: 16))
+    }.withRenderingMode(.alwaysOriginal)
+}
+
+struct ColorMenu: View {
+    @EnvironmentObject var store: Store
+    let products: [Product]
+    @Binding var picked: Set<String>
+    @Binding var title: String
+    var body: some View {
+        var count: [String: Int] = [:]
+        var hex: [String: String] = [:]
+        for p in products {
+            for c in p.colors {
+                count[c, default: 0] += 1
+                if hex[c] == nil { hex[c] = store.info[p.code]?.hex?[c] }
+            }
+        }
+        let groups = Dictionary(grouping: count.keys, by: family)
+        return Menu {
+            Button("Tất cả màu") { picked = []; title = "Màu" }
+            ForEach((families + ["Phối màu", "Khác"]).filter { groups[$0] != nil }, id: \.self) { f in
+                let names = groups[f]!.sorted()
+                Menu(f) {
+                    Button("Tất cả màu \(f)") { picked = Set(names); title = f }
+                    ForEach(names, id: \.self) { n in
+                        Button { picked = [n]; title = n } label: {
+                            Label { Text("\(n) (\(count[n] ?? 0))") } icon: { Image(uiImage: dot(hex[n])) }
+                        }
+                    }
+                }
+            }
+        } label: { Label(title, systemImage: "paintpalette").lineLimit(1) }
+    }
+}
+
+// Một ô trong danh sách hoặc lưới; nhấn giữ để xem to
+struct Cell: View {
+    let p: Product
+    let picked: Set<String>
+    let cols: Int   // 0 = danh sách
+    var color: String { p.colors.first { picked.contains($0) } ?? "" }
+    var url: String? { color.isEmpty ? p.cover : (p.pictures(color).first(where: has) ?? p.cover) }
+    @State var page = ""
+    var shownColor: String { cols == 1 && !page.isEmpty ? page : color }
+    var shownURL: String? { cols == 1 && !page.isEmpty ? p.pictures(page).first : url }
+    // Một ảnh một hàng: vuốt ngang đổi màu, chạm để xem chi tiết
+    var pager: some View {
+        VStack(spacing: 4) {
+            TabView(selection: $page) {
+                ForEach(p.colors, id: \.self) { c in
+                    NavigationLink { Detail(first: p, start: c) } label: { Pic(url: p.pictures(c).first) }
+                        .buttonStyle(.plain).tag(c)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(height: 440)
+            Text(p.code).font(.subheadline.bold())
+            Text("\(page) · màu \((p.colors.firstIndex(of: page) ?? 0) + 1)/\(p.colors.count)").font(.caption)
+            Text(money(p.price)).font(.caption).foregroundStyle(.secondary)
+            Badge(code: p.code)
+        }
+        .onAppear { if page.isEmpty { page = color.isEmpty ? (p.colors.first ?? "") : color } }
+        .onChange(of: color) { c in page = c.isEmpty ? (p.colors.first ?? "") : c }
+    }
+    var link: some View {
+        NavigationLink { Detail(first: p, start: color) } label: {
+            if cols == 0 {
+                HStack {
+                    Thumb(url: url).frame(width: 64, height: 80)
+                    VStack(alignment: .leading) {
+                        Text(p.code).font(.headline)
+                        Text(p.name).font(.caption).lineLimit(2)
+                        Text(money(p.price)).font(.subheadline)
+                        Badge(code: p.code)
+                    }
+                }
+            } else {
+                VStack(spacing: 4) {
+                    Thumb(url: url).frame(height: cols == 2 ? 220 : 140)
+                    Text(p.code).font(.subheadline.bold()).foregroundStyle(.primary)
+                    Text(money(p.price)).font(.caption).foregroundStyle(.secondary)
+                    Badge(code: p.code)
+                }.frame(maxWidth: .infinity)
+            }
+        }
+    }
+    var body: some View {
+        Group {
+            if cols == 1 { pager } else { link }
+        }
+        .contextMenu {
+            Button("Sao chép liên kết") { UIPasteboard.general.string = "https://pt2000.com.vn/san-pham/\(p.code).html" }
+        } preview: {
+            VStack(spacing: 8) {
+                Pic(url: shownURL).frame(width: 340, height: 480)
+                Text("\(p.code) · \(money(p.price))").font(.headline)
+                if !shownColor.isEmpty { Text(shownColor).font(.subheadline) }
+            }.padding()
+        }
+    }
+}

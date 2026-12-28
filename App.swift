@@ -304,6 +304,7 @@ struct Thumb: View {
 
 struct Detail: View {
     let first: Product
+    var start = ""
     @EnvironmentObject var store: Store
     var p: Product { store.products.first { $0.code == first.code } ?? first }
     @State private var syncing = false
@@ -376,6 +377,7 @@ struct Detail: View {
                 }
             }.padding()
         }.navigationTitle(p.code)
+        .onAppear { if color.isEmpty { color = start } }
         .modifier(Actions(p: p, color: color.isEmpty ? (p.colors.first ?? "") : color, result: $result))
         .fullScreenCover(item: $shot) { s in
             Viewer(urls: p.pictures(color.isEmpty ? (p.colors.first ?? "") : color)
@@ -392,7 +394,13 @@ struct Home: View {
     @AppStorage("grid") private var grid = false
     @State private var sort = 0
     @State private var managing = false
+    @State private var picked: Set<String> = []
+    @State private var colorTitle = "Màu"
+    @AppStorage("cols") private var cols = 3
     func norm(_ t: String) -> String { t.uppercased().filter { $0.isLetter || $0.isNumber } }
+    var inCategory: [Product] {
+        store.products.filter { p in cat == "Tất cả" || (p.categories ?? []).contains { $0.name == cat } }
+    }
     func filtered() -> [Product] {
         var a = store.products.filter { p in cat == "Tất cả" || (p.categories ?? []).contains { $0.name == cat } }
         let k = norm(q)
@@ -401,6 +409,7 @@ struct Home: View {
             let found = Set(byCode.map(\.code))
             a = byCode + a.filter { !found.contains($0.code) && matches($0, q, (store.notes[$0.code] ?? "") + " " + (store.tags[$0.code] ?? ""), store.notes[$0.code] ?? "") }
         }
+        if !picked.isEmpty { a = a.filter { p in p.colors.contains { picked.contains($0) } } }
         if sort == 1 || sort == 2 { a.sort { sort == 1 ? ($0.price ?? 0) < ($1.price ?? 0) : ($0.price ?? 0) > ($1.price ?? 0) } }
         if sort == 3 { a.reverse() }
         if sort == 4 { a = a.filter { store.info[$0.code]?.onSale == true } }
@@ -415,38 +424,21 @@ struct Home: View {
                 if grid {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 10)], spacing: 16) {
-                                ForEach(shown) { p in
-                                    NavigationLink { Detail(first: p) } label: {
-                                        VStack(spacing: 4) {
-                                            Thumb(url: p.cover).frame(height: 140)
-                                            Text(p.code).font(.subheadline.bold()).foregroundStyle(.primary)
-                                            Text(money(p.price)).font(.caption).foregroundStyle(.secondary)
-                                            Badge(code: p.code)
-                                        }.frame(maxWidth: .infinity)
-                                    }.buttonStyle(.plain)
-                                }
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: cols), spacing: 16) {
+                                ForEach(shown) { p in Cell(p: p, picked: picked, cols: cols).buttonStyle(.plain) }
                             }
                         }.padding(.horizontal)
                     }
+                    .simultaneousGesture(MagnificationGesture().onEnded { v in
+                        if v > 1.15 { cols = max(1, cols - 1) } else if v < 0.87 { cols = min(3, cols + 1) }
+                    })
                 } else {
                     List {
-                ForEach(shown) { p in
-                    NavigationLink { Detail(first: p) } label: {
-                        HStack {
-                            Thumb(url: p.cover).frame(width: 64, height: 80)
-                            VStack(alignment: .leading) {
-                                Text(p.code).font(.headline)
-                                Text(p.name).font(.caption).lineLimit(2)
-                                Text(money(p.price)).font(.subheadline)
-                                Badge(code: p.code)
-                            }
-                        }
-                    }
-                }
+                ForEach(shown) { p in Cell(p: p, picked: picked, cols: 0) }
                     }
                 }
             }
+            .onChange(of: cat) { _ in picked = []; colorTitle = "Màu" }
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 4) {
                     StatusRow(progress: store.progress)
@@ -454,6 +446,8 @@ struct Home: View {
                         Menu {
                             Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
                         } label: { Label(cat, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1) }
+                        Spacer()
+                        ColorMenu(products: inCategory, picked: $picked, title: $colorTitle)
                         Spacer()
                         Menu {
                             Picker("Sắp xếp", selection: $sort) {
@@ -465,6 +459,7 @@ struct Home: View {
                                 Text("Đã hết hàng").tag(5)
                             }
                         } label: { Label(["Mới nhất", "Giá tăng", "Giá giảm", "Cũ nhất", "Giảm giá", "Hết hàng"][sort], systemImage: "arrow.up.arrow.down") }
+                        Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.3x3") }.padding(.leading, 8)
                     }
                     if !q.isEmpty { Button("Tìm \"\(q)\" trên web") { Task { await store.webSearch(q) } }.disabled(store.busy) }
                 }.padding(.horizontal).padding(.vertical, 8).background(.bar)
@@ -473,11 +468,6 @@ struct Home: View {
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $q, placement: .navigationBarDrawer(displayMode: .always), prompt: "Gõ mã, ví dụ 386")
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button { grid.toggle() } label: {
-                        Image(systemName: grid ? "list.bullet" : "square.grid.3x3")
-                    }
-                }
                 ToolbarItem(placement: .navigationBarLeading) {
                     NavigationLink { PhotoSearch() } label: { Image(systemName: "camera.viewfinder") }
                 }
