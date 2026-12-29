@@ -339,25 +339,48 @@ final class Index {
     }
 }
 
+// Bảng màu trượt từ dưới lên: chỉ dựng khi mở nên bấm là hiện ngay
 struct ColorMenu: View {
     let found: Found
     @Binding var picked: Set<String>
     @Binding var title: String
+    @State private var open = false
     var body: some View {
-        Menu {
-            Button("Tất cả màu") { picked = []; title = "Màu" }
-            ForEach(families.filter { found.group[$0] != nil }, id: \.self) { f in
-                Menu("\(f) (\(found.group[f] ?? 0))") {
-                    let names = found.count.keys.filter { family($0) == f }.sorted()
-                    Button("Tất cả màu \(f) (\(found.group[f] ?? 0))") { picked = Set(names); title = f }
+        Button { open = true } label: { Label(title, systemImage: "paintpalette").lineLimit(1) }
+            .sheet(isPresented: $open) {
+                ColorSheet(found: found) { colors, name in
+                    picked = colors
+                    title = name
+                    open = false
+                }
+                .presentationDetents([.medium, .large])
+            }
+    }
+}
+
+struct ColorSheet: View {
+    let found: Found
+    let choose: (Set<String>, String) -> Void
+    var body: some View {
+        let groups = Dictionary(grouping: found.count.keys, by: family)
+        List {
+            Button("Tất cả màu") { choose([], "Màu") }
+            ForEach(families.filter { groups[$0] != nil }, id: \.self) { f in
+                let names = (groups[f] ?? []).sorted()
+                DisclosureGroup("\(f) (\(found.group[f] ?? 0))") {
+                    Button("Tất cả màu \(f)") { choose(Set(names), f) }
                     ForEach(names, id: \.self) { n in
-                        Button { picked = [n]; title = n } label: {
-                            Label { Text("\(n) (\(found.count[n] ?? 0))") } icon: { Image(uiImage: dot(found.hex[n])) }
+                        Button { choose([n], n) } label: {
+                            HStack {
+                                Image(uiImage: dot(found.hex[n]))
+                                Text("\(n) (\(found.count[n] ?? 0))").foregroundStyle(.primary)
+                            }
                         }
                     }
                 }
             }
-        } label: { Label(title, systemImage: "paintpalette").lineLimit(1) }
+        }
+        .listStyle(.plain)
     }
 }
 
