@@ -143,6 +143,7 @@ struct Actions: ViewModifier {
     let p: Product
     let color: String
     @Binding var result: String
+    let viewing: String
     @State private var editing = false
     @State private var note = ""
     func edit(_ scan: Bool) {
@@ -162,7 +163,8 @@ struct Actions: ViewModifier {
                 Button("Cập nhật mẫu này") { result = "Đang tải…"; Task { result = await store.refresh(p.code) } }
                 Button("Sao chép liên kết") { UIPasteboard.general.string = "https://pt2000.com.vn/san-pham/\(p.code).html"; result = "Đã chép liên kết" }
                 Button("Tải ảnh có watermark") {
-                    if let u = p.pictures(color).first(where: has), let img = UIImage(contentsOfFile: local(u).path) {
+                    let all = p.pictures(color)
+                    if let u = (all.contains(viewing) && has(viewing) ? viewing : all.first(where: has)), let img = UIImage(contentsOfFile: local(u).path) {
                         UIImageWriteToSavedPhotosAlbum(watermark(p, img, store.info[p.code]?.hex ?? [:], color), nil, nil, nil)
                         result = "Đã lưu vào Ảnh (nếu bạn cho phép)"
                     } else { result = "Màu này chưa có ảnh" }

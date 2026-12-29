@@ -327,6 +327,7 @@ struct Detail: View {
     @State private var result = ""
     @State private var color = ""
     @State private var loading = false
+    @State private var viewing = ""
     @State private var note = ""
     @State private var shot: Shot?
     var body: some View {
@@ -339,9 +340,9 @@ struct Detail: View {
                     Text("Chưa có ảnh màu này trong máy").foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 300)
                 } else {
-                    TabView {
+                    TabView(selection: $viewing) {
                         ForEach(have, id: \.self) { u in
-                            Pic(url: u).onTapGesture { shot = Shot(id: u) }
+                            Pic(url: u).onTapGesture { shot = Shot(id: u) }.tag(u)
                         }
                     }
                     .tabViewStyle(.page)
@@ -394,7 +395,7 @@ struct Detail: View {
             }.padding()
         }.navigationTitle(p.code)
         .onAppear { if color.isEmpty { color = start } }
-        .modifier(Actions(p: p, color: color.isEmpty ? (p.colors.first ?? "") : color, result: $result))
+        .modifier(Actions(p: p, color: color.isEmpty ? (p.colors.first ?? "") : color, result: $result, viewing: viewing))
         .fullScreenCover(item: $shot) { s in
             Viewer(urls: p.pictures(color.isEmpty ? (p.colors.first ?? "") : color)
                 .filter { FileManager.default.fileExists(atPath: local($0).path) }, current: s.id)
