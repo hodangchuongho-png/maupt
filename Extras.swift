@@ -31,7 +31,10 @@ extension Store {
         var seen = Set(known.map(\.code))
         let prefixes = Set((known.map(\.code) + Array(db.keys)).compactMap { $0.split(separator: "-").first.map(String.init) })
         var out: [Item] = []
-        for x in prefixes.sorted() {
+        quiet = true
+        defer { quiet = false }
+        for (n, x) in prefixes.sorted().enumerated() {
+            progress.text = "Đang quét mẫu hết hàng \(n * 100 / max(1, prefixes.count))%"
             guard let e = x.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
                   let a = try? await list("q=\(e)&") else { continue }
             out += a.filter { $0.canSell == false && seen.insert($0.code).inserted }
@@ -103,15 +106,16 @@ struct Badge: View {
 }
 
 // Ảnh kèm dải trắng: mã, giá, size, màu
-func watermark(_ p: Product, _ img: UIImage, _ hex: [String: String]) -> UIImage {
+func watermark(_ p: Product, _ img: UIImage, _ hex: [String: String], _ current: String) -> UIImage {
     let w = img.size.width, u = w / 24
     var sizes: [String] = []
     for v in p.variants where !sizes.contains(v.sizeName) { sizes.append(v.sizeName) }
     let size = sizes.count > 3 ? "\(sizes.first!) → \(sizes.last!)" : sizes.joined(separator: ", ")
     let text = NSMutableAttributedString()
-    func add(_ s: String, _ font: CGFloat, _ color: UIColor = .black, outline: Bool = false) {
+    func add(_ s: String, _ font: CGFloat, _ color: UIColor = .black, outline: Bool = false, line: Bool = false) {
         var a: [NSAttributedString.Key: Any] = [.font: UIFont.boldSystemFont(ofSize: font), .foregroundColor: color]
         if outline { a[.strokeColor] = UIColor.gray; a[.strokeWidth] = -2.5 }
+        if line { a[.underlineStyle] = NSUnderlineStyle.thick.rawValue; a[.underlineColor] = outline ? UIColor.gray : color }
         text.append(NSAttributedString(string: s, attributes: a))
     }
     add("\(p.code)  ·  \(money(p.price))\n", u * 1.2)
@@ -119,7 +123,7 @@ func watermark(_ p: Product, _ img: UIImage, _ hex: [String: String]) -> UIImage
     for (n, name) in p.colors.enumerated() {
         let v = UInt32((hex[name] ?? "").dropFirst(), radix: 16)
         let r = CGFloat((v ?? 0) >> 16 & 255) / 255, g = CGFloat((v ?? 0) >> 8 & 255) / 255, b = CGFloat((v ?? 0) & 255) / 255
-        add(name, u, UIColor(red: r, green: g, blue: b, alpha: 1), outline: 0.3 * r + 0.6 * g + 0.1 * b > 0.7)
+        add(name, u, UIColor(red: r, green: g, blue: b, alpha: 1), outline: 0.3 * r + 0.6 * g + 0.1 * b > 0.7, line: name == current)
         if n < p.colors.count - 1 { add("  ·  ", u) }
     }
     let box = text.boundingRect(with: CGSize(width: w - 2 * u, height: 4000), options: .usesLineFragmentOrigin, context: nil)
@@ -159,7 +163,7 @@ struct Actions: ViewModifier {
                 Button("Sao chép liên kết") { UIPasteboard.general.string = "https://pt2000.com.vn/san-pham/\(p.code).html"; result = "Đã chép liên kết" }
                 Button("Tải ảnh có watermark") {
                     if let u = p.pictures(color).first(where: has), let img = UIImage(contentsOfFile: local(u).path) {
-                        UIImageWriteToSavedPhotosAlbum(watermark(p, img, store.info[p.code]?.hex ?? [:]), nil, nil, nil)
+                        UIImageWriteToSavedPhotosAlbum(watermark(p, img, store.info[p.code]?.hex ?? [:], color), nil, nil, nil)
                         result = "Đã lưu vào Ảnh (nếu bạn cho phép)"
                     } else { result = "Màu này chưa có ảnh" }
                 }
@@ -246,11 +250,21 @@ struct Manage: View {
 }
 
 // Lọc màu theo nhóm
-let families = ["Đen", "Trắng", "Xanh", "Đỏ", "Nâu", "Xám", "Hồng", "Vàng", "Cam", "Tím", "Be", "Kem"]
+let families = ["Đen", "Trắng", "Xanh", "Rêu", "Đỏ", "Nâu", "Xám", "Hồng", "Vàng", "Cam", "Tím", "Be", "Kem", "Caro", "Sọc", "Jean", "Họa tiết", "Phối màu", "Khác"]
 func family(_ name: String) -> String {
-    let words = name.lowercased().split(separator: " ").map(String.init)
+    let words = name.lowercased().precomposedStringWithCanonicalMapping.split { $0 == " " || $0 == "-" || $0 == "_" }.map(String.init)
+    let text = " " + words.joined(separator: " ") + " "
+    func hit(_ list: [String]) -> Bool { list.contains { text.contains(" \($0) ") } }
+    if hit(["caro", "ca rô", "ca ro"]) { return "Caro" }
+    if hit(["sọc", "srd"]) || words.contains(where: { $0.hasPrefix("srd") }) { return "Sọc" }
+    if hit(["jean", "jeans"]) { return "Jean" }
+    if hit(["họa tiết", "hoạ tiết", "hoa", "chấm bi"]) { return "Họa tiết" }
+    if hit(["rêu"]) { return "Rêu" }
     if words.first == "phối" { return "Phối màu" }
-    for w in words { if let f = families.first(where: { $0.lowercased() == w }) { return f } }
+    for w in words {
+        if w == "biển" { return "Xanh" }
+        if let f = families.first(where: { $0.lowercased() == w }) { return f }
+    }
     return "Khác"
 }
 func dot(_ hex: String?) -> UIImage {
@@ -264,30 +278,81 @@ func dot(_ hex: String?) -> UIImage {
     }.withRenderingMode(.alwaysOriginal)
 }
 
+struct Found {
+    var shown: [Product] = []
+    var cats: [String] = ["Tất cả"]
+    var count: [String: Int] = [:]
+    var group: [String: Int] = [:]
+    var hex: [String: String] = [:]
+}
+// Chuẩn bị sẵn dữ liệu để gõ không bị đơ
+final class Index {
+    struct Entry { let p: Product; let code: String; let colors: [(String, String)]; let cats: [String]; let hay: String; let accented: String }
+    var entries: [Entry] = []
+    var cats: [String] = []
+    var stamp = ""
+    func norm(_ t: String) -> String { t.uppercased().filter { $0.isLetter || $0.isNumber } }
+    @MainActor func build(_ store: Store) {
+        let now = "\(store.version)|\(store.tags.count)"
+        if now == stamp { return }
+        stamp = now
+        entries = store.products.map { p in
+            let note = store.notes[p.code] ?? ""
+            let desc = (p.descriptionHtml ?? "").replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+            let hay = " " + plain([p.name, desc, note, store.tags[p.code] ?? ""].joined(separator: " ")).joined(separator: " ")
+            return Entry(p: p, code: norm(p.code), colors: p.colors.map { ($0, family($0)) }, cats: (p.categories ?? []).map(\.name),
+                         hay: hay, accented: " " + (p.name + " " + note).lowercased().precomposedStringWithCanonicalMapping)
+        }
+        cats = Set(entries.flatMap(\.cats)).sorted()
+    }
+    func find(_ q: String, _ cat: String, _ picked: Set<String>, _ sort: Int, _ info: [String: Info]) -> Found {
+        var a = cat == "Tất cả" ? entries : entries.filter { $0.cats.contains(cat) }
+        let k = norm(q)
+        if let first = k.first {
+            let byCode = a.filter { first.isNumber ? $0.code.contains(k) : $0.code.hasPrefix(k) }
+            let done = Set(byCode.map(\.p.code))
+            let typed = q.lowercased().precomposedStringWithCanonicalMapping
+            let exact = typed.folding(options: .diacriticInsensitive, locale: nil) != typed
+            let all = plain(q)
+            let skip: Set<String> = ["ao", "hinh", "in", "co", "chiec", "cai", "con"]
+            let important = all.filter { !skip.contains($0) }
+            let words = exact ? typed.split(separator: " ").map(String.init) : (important.isEmpty ? all : important)
+            let needles = words.map { " " + $0 }
+            a = byCode + a.filter { x in !done.contains(x.p.code) && !needles.isEmpty && needles.allSatisfy { (exact ? x.accented : x.hay).contains($0) } }
+        }
+        if sort == 4 { a = a.filter { info[$0.p.code]?.onSale == true } }
+        if sort == 5 { a = a.filter { info[$0.p.code]?.canSell == false } }
+        var f = Found()
+        f.cats = ["Tất cả"] + cats
+        for x in a {
+            for (c, _) in x.colors {
+                f.count[c, default: 0] += 1
+                if f.hex[c] == nil { f.hex[c] = info[x.p.code]?.hex?[c] }
+            }
+            for g in Set(x.colors.map(\.1)) { f.group[g, default: 0] += 1 }
+        }
+        if !picked.isEmpty { a = a.filter { x in x.colors.contains { picked.contains($0.0) } } }
+        if sort == 1 || sort == 2 { a.sort { sort == 1 ? ($0.p.price ?? 0) < ($1.p.price ?? 0) : ($0.p.price ?? 0) > ($1.p.price ?? 0) } }
+        if sort == 3 { a.reverse() }
+        f.shown = a.map(\.p)
+        return f
+    }
+}
+
 struct ColorMenu: View {
-    @EnvironmentObject var store: Store
-    let products: [Product]
+    let found: Found
     @Binding var picked: Set<String>
     @Binding var title: String
     var body: some View {
-        var count: [String: Int] = [:]
-        var hex: [String: String] = [:]
-        for p in products {
-            for c in p.colors {
-                count[c, default: 0] += 1
-                if hex[c] == nil { hex[c] = store.info[p.code]?.hex?[c] }
-            }
-        }
-        let groups = Dictionary(grouping: count.keys, by: family)
-        return Menu {
+        Menu {
             Button("Tất cả màu") { picked = []; title = "Màu" }
-            ForEach((families + ["Phối màu", "Khác"]).filter { groups[$0] != nil }, id: \.self) { f in
-                let names = groups[f]!.sorted()
-                Menu(f) {
-                    Button("Tất cả màu \(f)") { picked = Set(names); title = f }
+            ForEach(families.filter { found.group[$0] != nil }, id: \.self) { f in
+                Menu("\(f) (\(found.group[f] ?? 0))") {
+                    let names = found.count.keys.filter { family($0) == f }.sorted()
+                    Button("Tất cả màu \(f) (\(found.group[f] ?? 0))") { picked = Set(names); title = f }
                     ForEach(names, id: \.self) { n in
                         Button { picked = [n]; title = n } label: {
-                            Label { Text("\(n) (\(count[n] ?? 0))") } icon: { Image(uiImage: dot(hex[n])) }
+                            Label { Text("\(n) (\(found.count[n] ?? 0))") } icon: { Image(uiImage: dot(found.hex[n])) }
                         }
                     }
                 }
@@ -336,7 +401,9 @@ struct Cell: View {
                         Text(money(p.price)).font(.subheadline)
                         Badge(code: p.code)
                     }
-                }
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }.contentShape(Rectangle())
             } else {
                 VStack(spacing: 4) {
                     Thumb(url: url).frame(height: cols == 2 ? 220 : 140)

@@ -101,6 +101,7 @@ struct StatusRow: View {
     @Published var notes = UserDefaults.standard.dictionary(forKey: "notes") as? [String: String] ?? [:]
     func setNote(_ code: String, _ text: String) {
         notes[code] = text.isEmpty ? nil : text
+        version += 1
         UserDefaults.standard.set(notes, forKey: "notes")
     }
     @Published var tags = UserDefaults.standard.dictionary(forKey: "tags") as? [String: String] ?? [:]
@@ -114,7 +115,10 @@ struct StatusRow: View {
         if let d = try? Data(contentsOf: file), let x = try? JSONDecoder().decode([String: Product].self, from: d) { db = x }
         publish()
     }
+    @Published var version = 0
+    var quiet = false
     func publish() {
+        defer { version += 1 }
         var seen = Set<String>()
         products = (order + db.keys.sorted()).compactMap { seen.insert($0).inserted ? db[$0] : nil }
     }
@@ -136,7 +140,7 @@ struct StatusRow: View {
                 for n in start...min(start + 5, last) { g.addTask { (n, try await self.page(query, n).items) } }
                 for try await (n, items) in g { pages[n] = items }
             }
-            progress.text = "Đang đọc danh sách: \(pages.count)/\(last) trang"
+            if !quiet { progress.text = "Đang đọc danh sách \(pages.count * 100 / last)%" }
         }
         return (1...last).flatMap { pages[$0] ?? [] }
     }
@@ -166,49 +170,61 @@ struct StatusRow: View {
         save()
         return bad > 0 ? "Đã cập nhật, còn thiếu \(bad) ảnh" : "Đã cập nhật"
     }
-    func update(full: Bool) async {
+    // 0: mẫu mới, 1: giá và giảm giá, 2: mẫu hết hàng, 3: làm mới tất cả
+    func update(_ mode: Int) async {
         busy = true
         UIApplication.shared.isIdleTimerDisabled = true
-        defer { busy = false; UIApplication.shared.isIdleTimerDisabled = false; save() }
+        defer { busy = false; quiet = false; UIApplication.shared.isIdleTimerDisabled = false; save() }
         do {
-            var items: [Item]
-            do { items = try await list("") }
-            catch {
-                items = try await list("category=LEGACY_TAT_CA_SAN_PHAM_NAM&")
-                items += try await list("category=LEGACY_TAT_CA_SAN_PHAM_NU&")
+            var items: [Item] = []
+            if mode == 0 {
+                // Chỉ đọc trang mới nhất, gặp trang toàn mẫu đã có thì dừng
+                var n = 1
+                while true {
+                    progress.text = "Đang xem trang mới nhất \(n)"
+                    let p = try await page("", n)
+                    items += p.items
+                    if p.items.allSatisfy({ db[$0.code] != nil }) || n * 24 >= p.totalItems { break }
+                    n += 1
+                }
+            } else if mode != 2 {
+                items = try await list("")
+                UserDefaults.standard.set(items.map(\.code), forKey: "listed")
             }
-            UserDefaults.standard.set(items.map(\.code), forKey: "listed")
-            progress.text = "Đang tìm mẫu hết hàng…"
-            let out = await soldOut(items)
-            items += out
+            if mode >= 2 {
+                let out = await soldOut(items)
+                lightCodes.formUnion(out.map(\.code).filter { db[$0] == nil })
+                items += out
+            }
             remember(items)
-            UserDefaults.standard.set(items.map(\.code), forKey: "listed")
-            order = items.map(\.code)
-            let light = lightCodes.union(out.map(\.code))
-            let limit = self.limit
             for i in items { db[i.code]?.price = i.price }
-            let todo = items.filter { i in
-                guard !full, let p = db[i.code] else { return true }
-                return p.wanted(light.contains(i.code) ? 1 : limit).contains { !FileManager.default.fileExists(atPath: local($0).path) }
-            }
-            var done = 0, failed = 0, missing = 0
+            let known = Set(order)
+            order = items.map(\.code).filter { !known.contains($0) } + order
+            let limit = self.limit
+            let light = lightCodes
+            let todo = Array(items.filter { i in
+                guard mode != 3, let p = db[i.code] else { return true }
+                return mode == 1 && p.wanted(light.contains(i.code) ? 1 : limit).contains { !has($0) }
+            }.reversed())
+            var done = 0, failed = 0
+            let began = Date()
             for start in stride(from: 0, to: todo.count, by: 4) {
                 await withTaskGroup(of: (Product?, Int).self) { g in
                     for item in todo[start..<min(start + 4, todo.count)] {
-                        let old = full ? nil : db[item.code]
+                        let old = mode == 3 ? nil : db[item.code]
                         let n = light.contains(item.code) ? 1 : limit
                         g.addTask { await self.fetch(item.code, old, n, item.price) }
                     }
-                    for await (p, bad) in g {
+                    for await (p, _) in g {
                         done += 1
-                        missing += bad
                         if let p { db[p.code] = p } else { failed += 1 }
-                        progress.text = "Đang tải \(done)/\(todo.count) mẫu cần tải"
+                        let left = Int(Date().timeIntervalSince(began) / Double(done) * Double(todo.count - done))
+                        progress.text = "Đang tải \(done * 100 / todo.count)% (\(done)/\(todo.count)), còn khoảng \(left / 60) phút \(left % 60) giây"
                     }
                 }
                 if start % 100 == 0 { save() }
             }
-            progress.text = "Xong \(todo.count) mẫu. Lỗi: \(failed) mẫu, \(missing) ảnh"
+            progress.text = "Xong: tải \(todo.count - failed) mẫu, lỗi \(failed)"
         } catch { progress.text = "Không tải được. Kiểm tra mạng rồi bấm lại." }
     }
 }
@@ -388,104 +404,111 @@ struct Detail: View {
 
 struct Home: View {
     @StateObject private var store = Store()
+    @State private var index = Index()
+    @State private var found = Found()
     @State private var q = ""
+    @State private var lastQ = ""
     @State private var cat = "Tất cả"
-    @AppStorage("limit") private var limit = 4
-    @AppStorage("grid") private var grid = false
     @State private var sort = 0
     @State private var managing = false
     @State private var picked: Set<String> = []
     @State private var colorTitle = "Màu"
+    @AppStorage("limit") private var limit = 4
+    @AppStorage("grid") private var grid = false
     @AppStorage("cols") private var cols = 3
-    func norm(_ t: String) -> String { t.uppercased().filter { $0.isLetter || $0.isNumber } }
-    var inCategory: [Product] {
-        store.products.filter { p in cat == "Tất cả" || (p.categories ?? []).contains { $0.name == cat } }
+    @GestureState private var pinch: CGFloat = 1
+    var key: String { "\(q)|\(cat)|\(sort)|\(picked.sorted())|\(store.version)|\(store.tags.count)" }
+
+    var bar: some View {
+        VStack(spacing: 4) {
+            StatusRow(progress: store.progress)
+            HStack {
+                Menu {
+                    Picker("Loại", selection: $cat) { ForEach(found.cats, id: \.self) { Text($0).tag($0) } }
+                } label: { Label(cat, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1) }
+                Spacer()
+                ColorMenu(found: found, picked: $picked, title: $colorTitle)
+                Spacer()
+                Menu {
+                    Picker("Sắp xếp", selection: $sort) {
+                        Text("Mới nhất").tag(0)
+                        Text("Giá thấp → cao").tag(1)
+                        Text("Giá cao → thấp").tag(2)
+                        Text("Cũ nhất").tag(3)
+                        Text("Đang giảm giá").tag(4)
+                        Text("Đã hết hàng").tag(5)
+                    }
+                } label: { Label(["Mới nhất", "Giá tăng", "Giá giảm", "Cũ nhất", "Giảm giá", "Hết hàng"][sort], systemImage: "arrow.up.arrow.down").lineLimit(1) }
+                Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.3x3") }.padding(.leading, 8)
+            }
+            if !q.isEmpty { Button("Tìm \"\(q)\" trên web") { Task { await store.webSearch(q) } }.disabled(store.busy) }
+        }.padding(.horizontal).padding(.vertical, 8).background(.bar)
     }
-    func filtered() -> [Product] {
-        var a = store.products.filter { p in cat == "Tất cả" || (p.categories ?? []).contains { $0.name == cat } }
-        let k = norm(q)
-        if !k.isEmpty {
-            let byCode = a.filter { k.first!.isNumber ? norm($0.code).contains(k) : norm($0.code).hasPrefix(k) }
-            let found = Set(byCode.map(\.code))
-            a = byCode + a.filter { !found.contains($0.code) && matches($0, q, (store.notes[$0.code] ?? "") + " " + (store.tags[$0.code] ?? ""), store.notes[$0.code] ?? "") }
+    var results: some View {
+        ScrollView {
+            if grid {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: cols), spacing: 16) {
+                    ForEach(found.shown) { p in Cell(p: p, picked: picked, cols: cols).buttonStyle(.plain) }
+                }.padding(.horizontal)
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(found.shown) { p in
+                        Cell(p: p, picked: picked, cols: 0).buttonStyle(.plain).padding(.vertical, 8)
+                        Divider()
+                    }
+                }.padding(.horizontal)
+            }
         }
-        if !picked.isEmpty { a = a.filter { p in p.colors.contains { picked.contains($0) } } }
-        if sort == 1 || sort == 2 { a.sort { sort == 1 ? ($0.price ?? 0) < ($1.price ?? 0) : ($0.price ?? 0) > ($1.price ?? 0) } }
-        if sort == 3 { a.reverse() }
-        if sort == 4 { a = a.filter { store.info[$0.code]?.onSale == true } }
-        if sort == 5 { a = a.filter { store.info[$0.code]?.canSell == false } }
-        return a
+        .scrollDismissesKeyboard(.immediately)
+        .scaleEffect(grid ? min(1.25, max(0.8, pinch)) : 1)
+        .animation(.spring(response: 0.3), value: pinch)
+        .simultaneousGesture(MagnificationGesture()
+            .updating($pinch) { v, state, _ in state = v }
+            .onEnded { v in
+                guard grid else { return }
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    if v > 1.1 { cols = max(1, cols - 1) } else if v < 0.9 { cols = min(3, cols + 1) }
+                }
+            })
     }
     var body: some View {
-        let cats = ["Tất cả"] + Set(store.products.flatMap { ($0.categories ?? []).map(\.name) }).sorted()
-        let shown = filtered()
         NavigationStack {
-            Group {
-                if grid {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: cols), spacing: 16) {
-                                ForEach(shown) { p in Cell(p: p, picked: picked, cols: cols).buttonStyle(.plain) }
-                            }
-                        }.padding(.horizontal)
-                    }
-                    .simultaneousGesture(MagnificationGesture().onEnded { v in
-                        if v > 1.15 { cols = max(1, cols - 1) } else if v < 0.87 { cols = min(3, cols + 1) }
-                    })
-                } else {
-                    List {
-                ForEach(shown) { p in Cell(p: p, picked: picked, cols: 0) }
-                    }
-                }
-            }
-            .onChange(of: cat) { _ in picked = []; colorTitle = "Màu" }
-            .safeAreaInset(edge: .top) {
-                VStack(spacing: 4) {
-                    StatusRow(progress: store.progress)
-                    HStack {
-                        Menu {
-                            Picker("Loại", selection: $cat) { ForEach(cats, id: \.self) { Text($0).tag($0) } }
-                        } label: { Label(cat, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1) }
-                        Spacer()
-                        ColorMenu(products: inCategory, picked: $picked, title: $colorTitle)
-                        Spacer()
-                        Menu {
-                            Picker("Sắp xếp", selection: $sort) {
-                                Text("Mới nhất").tag(0)
-                                Text("Giá thấp → cao").tag(1)
-                                Text("Giá cao → thấp").tag(2)
-                                Text("Cũ nhất").tag(3)
-                                Text("Đang giảm giá").tag(4)
-                                Text("Đã hết hàng").tag(5)
-                            }
-                        } label: { Label(["Mới nhất", "Giá tăng", "Giá giảm", "Cũ nhất", "Giảm giá", "Hết hàng"][sort], systemImage: "arrow.up.arrow.down") }
-                        Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.3x3") }.padding(.leading, 8)
-                    }
-                    if !q.isEmpty { Button("Tìm \"\(q)\" trên web") { Task { await store.webSearch(q) } }.disabled(store.busy) }
-                }.padding(.horizontal).padding(.vertical, 8).background(.bar)
-            }
-            .navigationTitle("\(shown.count) mẫu")
+            results
+            .safeAreaInset(edge: .top) { bar }
+            .navigationTitle("\(found.shown.count) mẫu")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $q, placement: .navigationBarDrawer(displayMode: .always), prompt: "Gõ mã, ví dụ 386")
+            .onChange(of: cat) { _ in picked = []; colorTitle = "Màu" }
+            .task(id: key) {
+                // Chờ ngừng gõ rồi mới lọc
+                if q != lastQ {
+                    if (try? await Task.sleep(nanoseconds: 300_000_000)) == nil { return }
+                    lastQ = q
+                }
+                index.build(store)
+                found = index.find(q, cat, picked, sort, store.info)
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     NavigationLink { PhotoSearch() } label: { Image(systemName: "camera.viewfinder") }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                Menu("Cập nhật") {
-                    Button("Tải mẫu mới") { Task { await store.update(full: false) } }
-                    Button("Làm mới tất cả: giá, màu, tồn (lâu)") { Task { await store.update(full: true) } }
-                    Button("Dọn dẹp, dung lượng") { managing = true }
-                    Button("Nhận diện hình in (AI)") { Task { await store.scan() } }
-                    Picker("Ảnh tải sẵn", selection: $limit) {
-                        Text("4 ảnh mỗi màu").tag(4)
-                        Text("Tất cả các góc (rất nặng)").tag(99)
-                    }
-                }.disabled(store.busy)
+                    Menu("Cập nhật") {
+                        Button("Tải mẫu mới (nhanh)") { Task { await store.update(0) } }
+                        Button("Cập nhật giá, giảm giá") { Task { await store.update(1) } }
+                        Button("Quét mẫu hết hàng") { Task { await store.update(2) } }
+                        Button("Làm mới tất cả (rất lâu)") { Task { await store.update(3) } }
+                        Button("Dọn dẹp, dung lượng") { managing = true }
+                        Button("Nhận diện hình in (AI)") { Task { await store.scan() } }
+                        Picker("Ảnh tải sẵn", selection: $limit) {
+                            Text("4 ảnh mỗi màu").tag(4)
+                            Text("Tất cả các góc (rất nặng)").tag(99)
+                        }
+                    }.disabled(store.busy)
                 }
             }
         }
-        .sheet(isPresented: $managing) { Manage(list: filtered()).environmentObject(store) }
+        .sheet(isPresented: $managing) { Manage(list: found.shown).environmentObject(store) }
         .environmentObject(store)
     }
 }
