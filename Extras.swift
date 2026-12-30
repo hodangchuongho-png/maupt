@@ -341,18 +341,18 @@ final class Index {
     }
 }
 
-// Bảng màu trượt từ dưới lên: chỉ dựng khi mở nên bấm là hiện ngay
+// Bảng màu trượt từ dưới lên, tích chọn nhiều màu
 struct ColorMenu: View {
-    let found: Found
+    let found: () -> Found
     @Binding var picked: Set<String>
     @Binding var title: String
     @State private var open = false
     var body: some View {
         Button { open = true } label: { Label(title, systemImage: "paintpalette").lineLimit(1) }
             .sheet(isPresented: $open) {
-                ColorSheet(found: found) { colors, name in
+                ColorSheet(found: found(), chosen: picked) { colors in
                     picked = colors
-                    title = name
+                    title = colors.isEmpty ? "Màu" : (colors.count == 1 ? colors.first! : "\(colors.count) màu")
                     open = false
                 }
                 .presentationDetents([.medium, .large])
@@ -362,27 +362,47 @@ struct ColorMenu: View {
 
 struct ColorSheet: View {
     let found: Found
-    let choose: (Set<String>, String) -> Void
+    @State var chosen: Set<String>
+    let done: (Set<String>) -> Void
+    func box(_ on: Bool) -> some View {
+        Image(systemName: on ? "checkmark.square.fill" : "square").font(.title3).foregroundStyle(.blue)
+    }
     var body: some View {
         let groups = Dictionary(grouping: found.count.keys, by: family)
         List {
-            Button("Tất cả màu") { choose([], "Màu") }
+            Button("Bỏ chọn tất cả") { chosen = [] }.disabled(chosen.isEmpty)
             ForEach(families.filter { groups[$0] != nil }, id: \.self) { f in
                 let names = (groups[f] ?? []).sorted()
-                DisclosureGroup("\(f) (\(found.group[f] ?? 0))") {
-                    Button("Tất cả màu \(f)") { choose(Set(names), f) }
+                let all = chosen.isSuperset(of: names)
+                DisclosureGroup {
                     ForEach(names, id: \.self) { n in
-                        Button { choose([n], n) } label: {
+                        Button { if chosen.remove(n) == nil { chosen.insert(n) } } label: {
                             HStack {
+                                box(chosen.contains(n))
                                 Image(uiImage: dot(found.hex[n]))
-                                Text("\(n) (\(found.count[n] ?? 0))").foregroundStyle(.primary)
+                                Text(n).foregroundStyle(.primary)
+                                Spacer()
+                                Text("\(found.count[n] ?? 0) mã").foregroundStyle(.secondary)
                             }
-                        }
+                        }.buttonStyle(.borderless)
+                    }
+                } label: {
+                    HStack {
+                        Button { if all { chosen.subtract(names) } else { chosen.formUnion(names) } } label: { box(all) }
+                            .buttonStyle(.borderless)
+                        Text(f)
+                        Spacer()
+                        Text("\(found.group[f] ?? 0) mã").foregroundStyle(.secondary)
                     }
                 }
             }
         }
         .listStyle(.plain)
+        .safeAreaInset(edge: .bottom) {
+            Button { done(chosen) } label: {
+                Text(chosen.isEmpty ? "Xem tất cả màu" : "Xem \(chosen.count) màu đã chọn").frame(maxWidth: .infinity)
+            }.buttonStyle(.borderedProminent).padding()
+        }
     }
 }
 

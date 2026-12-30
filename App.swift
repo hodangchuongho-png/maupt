@@ -428,7 +428,7 @@ struct Home: View {
                     Picker("Loại", selection: $cat) { ForEach(found.cats, id: \.self) { Text($0).tag($0) } }
                 } label: { Label(cat, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1) }
                 Spacer()
-                ColorMenu(found: found, picked: $picked, title: $colorTitle)
+                ColorMenu(found: { found }, picked: $picked, title: $colorTitle)
                 Spacer()
                 Menu {
                     Picker("Sắp xếp", selection: $sort) {
