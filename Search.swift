@@ -69,7 +69,7 @@ func apart(_ a: [Double], _ b: [Double]) -> Double {
 
 struct Hit { let code: String; let color: String }
 
-func search(_ input: [CGImage], _ products: [Product], _ tint: [Double]?, _ report: @escaping (String) -> Void) -> [Hit] {
+func search(_ input: [CGImage], _ products: [Product], _ tint: [Double]?, _ group: String?, _ report: @escaping (String) -> Void) -> [Hit] {
     var cache: [String: VNFeaturePrintObservation] = [:]
     if let d = try? Data(contentsOf: printFile),
        let x = try? NSKeyedUnarchiver.unarchivedObject(ofClasses: [NSDictionary.self, NSString.self, VNFeaturePrintObservation.self], from: d) as? [String: VNFeaturePrintObservation] { cache = x }
@@ -96,7 +96,7 @@ func search(_ input: [CGImage], _ products: [Product], _ tint: [Double]?, _ repo
     var best: [String: (Float, String)] = [:]
     var colorGap: [String: (Double, String)] = [:]
     for (n, p) in products.enumerated() {
-        for color in p.colors {
+        for color in p.colors where group == nil || family(color) == group {
             autoreleasepool {
                 let pics = p.pictures(color)
                 if let tint, let first = pics.first {
@@ -154,6 +154,7 @@ struct PhotoSearch: View {
     @State private var busy = false
     @State private var code = ""
     @State private var cat = "Tất cả"
+    @State private var shade = "Mọi màu"
 
     // Thu hẹp theo loại và mã trước khi so hình
     func scope() -> [Product] {
@@ -172,11 +173,13 @@ struct PhotoSearch: View {
         found = []
         let products = scope()
         let box = crop
+        let group = shade == "Mọi màu" ? nil : shade
         Task.detached(priority: .userInitiated) {
             let cut = box.flatMap { part(img, $0) }
             let input = cut.map { [$0] } ?? regions(img)
-            let tint = cut.flatMap { tone($0, dropBackground: false) }
-            let hits = search(input, products, tint) { t in Task { @MainActor in if busy { status = t } } }
+            // Đã chọn màu bằng tay thì không tự đoán màu nữa
+            let tint = group == nil ? cut.flatMap { tone($0, dropBackground: false) } : nil
+            let hits = search(input, products, tint, group) { t in Task { @MainActor in if busy { status = t } } }
             await MainActor.run {
                 found = hits
                 busy = false
@@ -198,6 +201,9 @@ struct PhotoSearch: View {
                         }
                     } label: { Label(cat, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1) }
                 }.disabled(busy)
+                Menu {
+                    Picker("Màu", selection: $shade) { ForEach(["Mọi màu"] + families, id: \.self) { Text($0).tag($0) } }
+                } label: { Label(shade, systemImage: "paintpalette") }.disabled(busy)
                 PhotosPicker("Chọn hình khách gửi", selection: $item, matching: .images)
                     .buttonStyle(.borderedProminent).disabled(busy)
                 if let photo {
@@ -244,6 +250,7 @@ struct PhotoSearch: View {
         }
         .navigationTitle("Tìm bằng hình")
         .onChange(of: cat) { _ in run() }
+        .onChange(of: shade) { _ in run() }
         .onChange(of: item) { new in
             Task {
                 guard let d = try? await new?.loadTransferable(type: Data.self), let img = UIImage(data: d) else { return }
