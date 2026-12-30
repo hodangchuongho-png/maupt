@@ -34,17 +34,52 @@ func regions(_ img: CGImage) -> [CGImage] {
     return a
 }
 
-func search(_ input: [CGImage], _ products: [Product], _ report: @escaping (String) -> Void) -> [String] {
+// Màu chủ đạo (hệ Lab). Ảnh mẫu thì bỏ nền, vùng khoanh thì lấy phần giữa
+func tone(_ img: CGImage, dropBackground: Bool) -> [Double]? {
+    let n = 40
+    guard let c = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    c.draw(img, in: CGRect(x: 0, y: 0, width: n, height: n))
+    guard let data = c.data else { return nil }
+    let px = data.bindMemory(to: UInt8.self, capacity: n * n * 4)
+    func rgb(_ x: Int, _ y: Int) -> [Double] { (0..<3).map { Double(px[(y * n + x) * 4 + $0]) } }
+    let edge = dropBackground ? 4 : 8
+    var all: [[Double]] = []
+    for y in edge..<(n - edge) { for x in edge..<(n - edge) { all.append(rgb(x, y)) } }
+    var keep = all
+    if dropBackground {
+        let bg = rgb(1, 1)
+        let item = all.filter { p in (0..<3).reduce(0.0) { $0 + abs(p[$1] - bg[$1]) } > 24 }
+        if item.count > 40 { keep = item }
+    }
+    let m = (0..<3).map { k -> Double in
+        let v = keep.map { $0[k] }.sorted()[keep.count / 2] / 255
+        return v > 0.04045 ? pow((v + 0.055) / 1.055, 2.4) : v / 12.92
+    }
+    func f(_ t: Double) -> Double { t > 0.008856 ? pow(t, 1.0 / 3) : 7.787 * t + 16.0 / 116 }
+    let x = f((0.4124 * m[0] + 0.3576 * m[1] + 0.1805 * m[2]) / 0.95047)
+    let y = f(0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2])
+    let z = f((0.0193 * m[0] + 0.1192 * m[1] + 0.9505 * m[2]) / 1.08883)
+    return [116 * y - 16, 500 * (x - y), 200 * (y - z)]
+}
+func apart(_ a: [Double], _ b: [Double]) -> Double {
+    let l = 0.8 * (a[0] - b[0]), u = a[1] - b[1], v = a[2] - b[2]
+    return (l * l + u * u + v * v).squareRoot()
+}
+
+struct Hit { let code: String; let color: String }
+
+func search(_ input: [CGImage], _ products: [Product], _ tint: [Double]?, _ report: @escaping (String) -> Void) -> [Hit] {
     var cache: [String: VNFeaturePrintObservation] = [:]
     if let d = try? Data(contentsOf: printFile),
        let x = try? NSKeyedUnarchiver.unarchivedObject(ofClasses: [NSDictionary.self, NSString.self, VNFeaturePrintObservation.self], from: d) as? [String: VNFeaturePrintObservation] { cache = x }
+    let toneFile = docs.appendingPathComponent("tones.json")
+    var tones = (try? JSONDecoder().decode([String: [Double]].self, from: Data(contentsOf: toneFile))) ?? [:]
+    var added = 0
     func save() {
         try? NSKeyedArchiver.archivedData(withRootObject: cache as NSDictionary, requiringSecureCoding: true).write(to: printFile)
+        try? JSONEncoder().encode(tones).write(to: toneFile)
     }
-    let queries = input.compactMap { featurePrint($0) }
-    var scores = queries.map { _ in [String: Float]() }
-    var same: [String: Float] = [:]
-    var added = 0
     func stored(_ key: String, _ url: String, _ crop: Bool) -> VNFeaturePrintObservation? {
         if let fp = cache[key] { return fp }
         guard var img = UIImage(contentsOfFile: local(url).path)?.cgImage else { return nil }
@@ -55,24 +90,40 @@ func search(_ input: [CGImage], _ products: [Product], _ report: @escaping (Stri
         if added % 500 == 0 { save() }
         return fp
     }
+    let queries = input.compactMap { featurePrint($0) }
+    var scores = queries.map { _ in [String: Float]() }
+    var same: [String: Float] = [:]
+    var best: [String: (Float, String)] = [:]
+    var colorGap: [String: (Double, String)] = [:]
     for (n, p) in products.enumerated() {
         for color in p.colors {
-            // So với MỌI ảnh đã tải, kể cả ảnh người mẫu
-            for (k, url) in p.pictures(color).enumerated() {
-                autoreleasepool {
+            autoreleasepool {
+                let pics = p.pictures(color)
+                if let tint, let first = pics.first {
+                    if tones[first] == nil, let img = UIImage(contentsOfFile: local(first).path)?.cgImage {
+                        tones[first] = tone(img, dropBackground: true)
+                        added += 1
+                    }
+                    guard let t = tones[first] else { return }
+                    let gap = apart(t, tint)
+                    if gap < colorGap[p.code]?.0 ?? .infinity { colorGap[p.code] = (gap, color) }
+                    if gap > 20 { return }
+                }
+                for (k, url) in pics.enumerated() {
                     var prints: [VNFeaturePrintObservation] = []
                     if let full = stored("full|" + url, url, false) {
                         prints.append(full)
                         var d: Float = 0
-                        if let q = queries.first, (try? q.computeDistance(&d, to: full)) != nil {
-                            same[p.code] = min(d, same[p.code] ?? d)
-                        }
+                        if let q = queries.first, (try? q.computeDistance(&d, to: full)) != nil { same[p.code] = min(d, same[p.code] ?? d) }
                     }
                     if k == 0, let mid = stored(url, url, true) { prints.append(mid) }
                     for fp in prints {
                         for (i, q) in queries.enumerated() {
                             var d: Float = 0
-                            if (try? q.computeDistance(&d, to: fp)) != nil { scores[i][p.code] = min(d, scores[i][p.code] ?? d) }
+                            if (try? q.computeDistance(&d, to: fp)) != nil {
+                                scores[i][p.code] = min(d, scores[i][p.code] ?? d)
+                                if d < best[p.code]?.0 ?? .greatestFiniteMagnitude { best[p.code] = (d, color) }
+                            }
                         }
                     }
                 }
@@ -81,7 +132,6 @@ func search(_ input: [CGImage], _ products: [Product], _ report: @escaping (Stri
         if n % 20 == 0 { report("Đang so hình: \(n)/\(products.count) mẫu (lần đầu lâu hơn)") }
     }
     if added > 0 { save() }
-    // Ảnh trùng lên đầu, sau đó lấy luân phiên kết quả từng vùng (áo, quần...)
     var out = same.filter { $0.value < 0.2 }.sorted { $0.value < $1.value }.map(\.key)
     var seen = Set(out)
     let ranked = scores.map { $0.sorted { $0.value < $1.value }.prefix(30).map(\.key) }
@@ -90,7 +140,7 @@ func search(_ input: [CGImage], _ products: [Product], _ report: @escaping (Stri
             if seen.insert(list[r]).inserted { out.append(list[r]) }
         }
     }
-    return out
+    return out.map { Hit(code: $0, color: (tint == nil ? best[$0]?.1 : colorGap[$0]?.1) ?? "") }
 }
 
 struct PhotoSearch: View {
@@ -99,23 +149,38 @@ struct PhotoSearch: View {
     @State private var photo: UIImage?
     @State private var crop: CGRect?
     @State private var cropping = false
-    @State private var found: [String] = []
+    @State private var found: [Hit] = []
     @State private var status = ""
     @State private var busy = false
+    @State private var code = ""
+    @State private var cat = "Tất cả"
+
+    // Thu hẹp theo loại và mã trước khi so hình
+    func scope() -> [Product] {
+        let k = code.uppercased().filter { $0.isLetter || $0.isNumber }
+        return store.products.filter { p in
+            guard cat == "Tất cả" || (p.categories ?? []).contains(where: { $0.name == cat }) else { return false }
+            guard let first = k.first else { return true }
+            let c = p.code.uppercased().filter { $0.isLetter || $0.isNumber }
+            return first.isNumber ? c.contains(k) : c.hasPrefix(k)
+        }
+    }
 
     func run() {
         guard !busy, let img = photo?.cgImage else { return }
         busy = true
         found = []
-        let products = store.products
+        let products = scope()
         let box = crop
         Task.detached(priority: .userInitiated) {
-            let input = box.flatMap { part(img, $0) }.map { [$0] } ?? regions(img)
-            let codes = search(input, products) { t in Task { @MainActor in if busy { status = t } } }
+            let cut = box.flatMap { part(img, $0) }
+            let input = cut.map { [$0] } ?? regions(img)
+            let tint = cut.flatMap { tone($0, dropBackground: false) }
+            let hits = search(input, products, tint) { t in Task { @MainActor in if busy { status = t } } }
             await MainActor.run {
-                found = codes
+                found = hits
                 busy = false
-                status = codes.isEmpty ? "Không tìm được, hãy tải ảnh mẫu trước" : "\(codes.count) mẫu gần giống nhất"
+                status = hits.isEmpty ? "Không có mẫu phù hợp trong \(products.count) mẫu đang lọc" : "\(hits.count) mẫu gần giống nhất trong \(products.count) mẫu"
             }
         }
     }
@@ -123,6 +188,16 @@ struct PhotoSearch: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
+                HStack {
+                    TextField("Mã, ví dụ NJ", text: $code)
+                        .textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                        .textInputAutocapitalization(.characters).submitLabel(.search).onSubmit { run() }
+                    Menu {
+                        Picker("Loại", selection: $cat) {
+                            ForEach(["Tất cả"] + Set(store.products.flatMap { ($0.categories ?? []).map(\.name) }).sorted(), id: \.self) { Text($0).tag($0) }
+                        }
+                    } label: { Label(cat, systemImage: "line.3.horizontal.decrease.circle").lineLimit(1) }
+                }.disabled(busy)
                 PhotosPicker("Chọn hình khách gửi", selection: $item, matching: .images)
                     .buttonStyle(.borderedProminent).disabled(busy)
                 if let photo {
@@ -145,26 +220,30 @@ struct PhotoSearch: View {
                             }
                         })
                         .frame(maxHeight: cropping ? 420 : 200)
-                    Button(cropping ? "Tìm theo vùng đã khoanh" : "Cắt ảnh (nếu chưa ra đúng)") {
+                    Button(cropping ? "Tìm theo vùng đã khoanh" : "Cắt ảnh (lọc đúng màu)") {
                         if cropping { cropping = false; run() } else { cropping = true; crop = nil }
                     }.disabled(busy)
-                    if cropping { Text("Kéo ngón tay khoanh quanh áo").font(.caption) }
+                    if cropping { Text("Khoanh gọn bên trong món đồ, càng ít nền càng đúng màu").font(.caption) }
+                    Button("Tìm lại") { run() }.disabled(busy)
                 }
                 Text(status).font(.footnote)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 105))], spacing: 14) {
-                    ForEach(found.compactMap { c in store.products.first { $0.code == c } }) { p in
-                        NavigationLink { Detail(first: p) } label: {
-                            VStack {
-                                Thumb(url: p.cover).frame(height: 140)
-                                Text(p.code).font(.subheadline.bold())
-                                Text(money(p.price)).font(.caption)
-                            }
-                        }.buttonStyle(.plain)
+                    ForEach(found, id: \.code) { h in
+                        if let p = store.products.first(where: { $0.code == h.code }) {
+                            NavigationLink { Detail(first: p, start: h.color) } label: {
+                                VStack {
+                                    Thumb(url: p.pictures(h.color).first ?? p.cover).frame(height: 140)
+                                    Text(p.code).font(.subheadline.bold())
+                                    Text(money(p.price)).font(.caption)
+                                }
+                            }.buttonStyle(.plain)
+                        }
                     }
                 }
             }.padding()
         }
         .navigationTitle("Tìm bằng hình")
+        .onChange(of: cat) { _ in run() }
         .onChange(of: item) { new in
             Task {
                 guard let d = try? await new?.loadTransferable(type: Data.self), let img = UIImage(data: d) else { return }
