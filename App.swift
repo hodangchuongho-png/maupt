@@ -23,6 +23,7 @@ struct Product: Codable, Identifiable {
     let descriptionHtml: String?
     var updated: Date?
     var manual: Bool?
+    var stub: Bool?
     var stamp: String?
     var id: String { code }
     var colors: [String] {
@@ -125,6 +126,12 @@ struct StatusRow: View {
         products = (order + db.keys.sorted()).compactMap { seen.insert($0).inserted ? db[$0] : nil }
         // Giá sale tại cửa hàng đè lên giá web khi hiển thị
         for i in products.indices { if let s = shop[products[i].code] { products[i].price = s } }
+        // Mã có giá sale nhưng chưa có mẫu trong máy
+        for (code, price) in shop.sorted(by: { $0.key < $1.key }) where db[code] == nil {
+            let dict: [String: Any] = ["code": code, "name": "Chưa có ảnh", "price": price, "stub": true,
+                                       "variants": [[String: Any]](), "media": [[String: Any]]()]
+            if let d = try? JSONSerialization.data(withJSONObject: dict), let p = try? JSONDecoder().decode(Product.self, from: d) { products.append(p) }
+        }
     }
     func save() {
         try? JSONEncoder().encode(db).write(to: file, options: .atomic)
@@ -370,6 +377,7 @@ struct Detail: View {
                 Text(p.name).font(.headline)
                 Text(money(p.price)).font(.title2.bold())
                 Badge(code: p.code)
+                if p.stub == true { AddPhotoLink(p: p) }
                 if let n = store.notes[p.code] { Text("Chú thích: \(n)").font(.subheadline) }
                 if !result.isEmpty { Text(result).font(.footnote) }
                 if let d = p.updated { Text("Cập nhật lúc \(d.formatted(date: .numeric, time: .shortened))").font(.caption).foregroundStyle(.secondary) }

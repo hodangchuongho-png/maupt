@@ -475,7 +475,7 @@ struct Cell: View {
     }
     var body: some View {
         Group {
-            if cols == 1 { pager } else { link }
+            if cols == 1 && !p.colors.isEmpty { pager } else { link }
         }
         .contextMenu {
             Button("Sao chép liên kết") { UIPasteboard.general.string = "https://pt2000.com.vn/san-pham/\(p.code).html" }

@@ -151,9 +151,9 @@ struct ShopView: View {
 struct AddProduct: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
-    @State private var code = ""
+    @State var code = ""
     @State private var name = ""
-    @State private var price = ""
+    @State var price = ""
     @State private var color = ""
     @State private var sizes = "S, M, L"
     @State private var cat = ""
@@ -161,6 +161,10 @@ struct AddProduct: View {
     @State private var items: [PhotosPickerItem] = []
     @State private var camera = false
 
+    var onWeb: Bool {
+        guard let p = store.db[code.uppercased()] else { return false }
+        return p.manual != true
+    }
     var body: some View {
         Form {
             TextField("Mã (bắt buộc)", text: $code).textInputAutocapitalization(.characters).autocorrectionDisabled()
@@ -181,8 +185,8 @@ struct AddProduct: View {
                 if v < 10000 { v *= 1000 }
                 store.addManual(code: c, name: name.isEmpty ? c : name, price: v, color: color, sizes: sizes, cat: cat, photos: photos)
                 dismiss()
-            }.disabled(code.isEmpty || color.isEmpty || photos.isEmpty || (store.products.contains { $0.code == code.uppercased() && $0.manual != true }))
-            if store.products.contains(where: { $0.code == code.uppercased() && $0.manual != true }) { Text("Mã này đã có từ web").foregroundStyle(.red) }
+            }.disabled(code.isEmpty || color.isEmpty || photos.isEmpty || onWeb)
+            if onWeb { Text("Mã này đã có từ web").foregroundStyle(.red) }
         }
         .navigationTitle("Thêm mẫu")
         .fullScreenCover(isPresented: $camera) { Camera { photos.append($0) }.ignoresSafeArea() }
@@ -191,5 +195,13 @@ struct AddProduct: View {
                 for i in new { if let d = try? await i.loadTransferable(type: Data.self), let img = UIImage(data: d) { photos.append(img) } }
             }
         }
+    }
+}
+
+struct AddPhotoLink: View {
+    let p: Product
+    var body: some View {
+        NavigationLink("Chụp thêm ảnh cho mã này") { AddProduct(code: p.code, price: String(Int(p.price ?? 0))) }
+            .buttonStyle(.borderedProminent)
     }
 }
