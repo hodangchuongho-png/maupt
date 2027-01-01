@@ -89,6 +89,25 @@ struct Camera: UIViewControllerRepresentable {
     func updateUIViewController(_ p: UIImagePickerController, context: Context) {}
 }
 
+// Chọn file: iOS chép file vào app trước nên app tự cài cũng đọc được
+struct DocPicker: UIViewControllerRepresentable {
+    let done: (URL) -> Void
+    final class Box: NSObject, UIDocumentPickerDelegate {
+        var done: ((URL) -> Void)?
+        func documentPicker(_ c: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let u = urls.first { done?(u) }
+        }
+    }
+    func makeCoordinator() -> Box { Box() }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let c = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        context.coordinator.done = done
+        c.delegate = context.coordinator
+        return c
+    }
+    func updateUIViewController(_ c: UIDocumentPickerViewController, context: Context) {}
+}
+
 struct ShopView: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) private var dismiss
@@ -98,10 +117,7 @@ struct ShopView: View {
     @State private var pasted = ""
     @State private var backup: URL?
 
-    func read(_ r: Result<URL, Error>) {
-        guard let u = try? r.get() else { return }
-        _ = u.startAccessingSecurityScopedResource()
-        defer { u.stopAccessingSecurityScopedResource() }
+    func read(_ u: URL) {
         guard let d = try? Data(contentsOf: u) else { result = "Không mở được file"; return }
         if restoring { result = store.restore(d) }
         else if let t = String(data: d, encoding: .utf8) ?? String(data: d, encoding: .utf16) ?? String(data: d, encoding: .isoLatin1) { result = store.importSale(t) }
@@ -127,7 +143,7 @@ struct ShopView: View {
             }
             .navigationTitle("Cửa hàng")
             .toolbar { Button("Đóng") { dismiss() } }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.commaSeparatedText, .plainText, .json]) { read($0) }
+            .sheet(isPresented: $importing) { DocPicker { read($0) } }
         }
     }
 }

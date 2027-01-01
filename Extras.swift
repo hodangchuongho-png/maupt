@@ -247,12 +247,11 @@ struct Manage: View {
                 Button("Xoá", role: .destructive) { store.delete(gone) }
                 Button("Giữ lại", role: .cancel) {}
             } message: { Text(gone.prefix(30).joined(separator: ", ")) }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { r in
-                guard let u = try? r.get() else { return }
-                _ = u.startAccessingSecurityScopedResource()
-                defer { u.stopAccessingSecurityScopedResource() }
-                if let d = try? Data(contentsOf: u), let n = try? JSONDecoder().decode([String: String].self, from: d) {
-                    for (c, t) in n { store.setNote(c, t) }
+            .sheet(isPresented: $importing) {
+                DocPicker { u in
+                    if let d = try? Data(contentsOf: u), let n = try? JSONDecoder().decode([String: String].self, from: d) {
+                        for (c, t) in n { store.setNote(c, t) }
+                    }
                 }
             }
             .task {
