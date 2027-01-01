@@ -22,6 +22,7 @@ struct Product: Codable, Identifiable {
     var price: Double?
     let descriptionHtml: String?
     var updated: Date?
+    var manual: Bool?
     var stamp: String?
     var id: String { code }
     var colors: [String] {
@@ -104,6 +105,7 @@ struct StatusRow: View {
         version += 1
         UserDefaults.standard.set(notes, forKey: "notes")
     }
+    @Published var shop = UserDefaults.standard.dictionary(forKey: "shop") as? [String: Double] ?? [:]
     @Published var tags = UserDefaults.standard.dictionary(forKey: "tags") as? [String: String] ?? [:]
     @Published var products: [Product] = []
     @Published var busy = false
@@ -121,6 +123,8 @@ struct StatusRow: View {
         defer { version += 1 }
         var seen = Set<String>()
         products = (order + db.keys.sorted()).compactMap { seen.insert($0).inserted ? db[$0] : nil }
+        // Giá sale tại cửa hàng đè lên giá web khi hiển thị
+        for i in products.indices { if let s = shop[products[i].code] { products[i].price = s } }
     }
     func save() {
         try? JSONEncoder().encode(db).write(to: file, options: .atomic)
@@ -203,7 +207,7 @@ struct StatusRow: View {
             let limit = self.limit
             let light = lightCodes
             let todo = Array(items.filter { i in
-                guard mode != 3, let p = db[i.code] else { return true }
+                guard mode != 3, let p = db[i.code], p.manual != true else { return true }
                 return mode == 1 && p.wanted(light.contains(i.code) ? 1 : limit).contains { !has($0) }
             }.reversed())
             var done = 0, failed = 0
@@ -377,7 +381,7 @@ struct Detail: View {
                 }
                 Text("Size màu \(c) (tồn lúc cập nhật)").font(.headline)
                 ForEach(p.variants.filter { $0.colorName == c }, id: \.sizeName) { v in
-                    HStack { Text(v.sizeName).bold(); Spacer(); Text("còn \(v.availableQuantity ?? 0)") }
+                    HStack { Text(v.sizeName).bold(); Spacer(); Text(p.manual == true ? "" : "còn \(v.availableQuantity ?? 0)") }
                 }
                 if let t = p.sharedSizeChart {
                     Text("Bảng số đo").font(.headline)
@@ -412,6 +416,7 @@ struct Home: View {
     @State private var cat = "Tất cả"
     @State private var sort = 0
     @State private var managing = false
+    @State private var shopping = false
     @State private var picked: Set<String> = []
     @State private var colorTitle = "Màu"
     @AppStorage("limit") private var limit = 4
@@ -487,7 +492,7 @@ struct Home: View {
                     lastQ = q
                 }
                 index.build(store)
-                found = index.find(q, cat, picked, sort, store.info)
+                found = index.find(q, cat, picked, sort, store.saleInfo)
             }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -499,6 +504,7 @@ struct Home: View {
                         Button("Cập nhật giá, giảm giá") { Task { await store.update(1) } }
                         Button("Quét mẫu hết hàng") { Task { await store.update(2) } }
                         Button("Làm mới tất cả (rất lâu)") { Task { await store.update(3) } }
+                        Button("Giá sale, thêm mẫu") { shopping = true }
                         Button("Dọn dẹp, dung lượng") { managing = true }
                         Button("Nhận diện hình in (AI)") { Task { await store.scan() } }
                         Picker("Ảnh tải sẵn", selection: $limit) {
@@ -509,6 +515,7 @@ struct Home: View {
                 }
             }
         }
+        .sheet(isPresented: $shopping) { ShopView().environmentObject(store) }
         .sheet(isPresented: $managing) { Manage(list: found.shown).environmentObject(store) }
         .environmentObject(store)
     }

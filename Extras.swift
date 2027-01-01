@@ -17,6 +17,11 @@ var lightCodes: Set<String> {
 func has(_ url: String) -> Bool { FileManager.default.fileExists(atPath: local(url).path) }
 
 extension Store {
+    var saleInfo: [String: Info] {
+        var a = info
+        for c in shop.keys { a[c, default: Info()].discount = 1; a[c]?.saleEnds = nil }
+        return a
+    }
     func remember(_ items: [Item]) {
         var all = info
         for i in items {
@@ -56,7 +61,7 @@ extension Store {
     }
     func lighten(_ codes: [String]) {
         for c in codes {
-            guard let p = db[c] else { continue }
+            guard let p = db[c], p.manual != true else { continue }
             for color in p.colors { for u in p.pictures(color).dropFirst() { try? FileManager.default.removeItem(at: local(u)) } }
         }
         lightCodes.formUnion(codes)
@@ -69,7 +74,7 @@ extension Store {
         defer { busy = false }
         let listed = Set(UserDefaults.standard.stringArray(forKey: "listed") ?? [])
         if listed.isEmpty { progress.text = "Hãy bấm Tải mẫu mới trước"; return [] }
-        let check = db.keys.filter { !listed.contains($0) }
+        let check = db.keys.filter { !listed.contains($0) && db[$0]?.manual != true }
         var gone: [String] = []
         for (n, c) in check.enumerated() {
             progress.text = "Đang kiểm tra \(n + 1)/\(check.count)"
@@ -93,7 +98,16 @@ struct Badge: View {
     @EnvironmentObject var store: Store
     let code: String
     var body: some View {
-        if let i = store.info[code] {
+        if let s = store.shop[code] {
+            let old = max(store.info[code]?.comparePrice ?? 0, store.db[code]?.price ?? 0)
+            Text("Sale tại cửa hàng").font(.caption2).foregroundStyle(.red)
+            if old > s {
+                HStack(spacing: 4) {
+                    Text(money(old)).strikethrough()
+                    Text("-\(Int(((old - s) / old * 100).rounded()))%").foregroundStyle(.red)
+                }.font(.caption2)
+            }
+        } else if let i = store.info[code] {
             if i.canSell == false { Text("Hết hàng trên web").font(.caption2).foregroundStyle(.orange) }
             if i.onSale {
                 HStack(spacing: 4) {
@@ -179,6 +193,7 @@ struct Actions: ViewModifier {
                     }
                 }
                 Button("Chế độ nhẹ mẫu này") { store.lighten([p.code]); result = "Đã xoá ảnh phụ" }
+                if p.manual == true { Button("Xoá mẫu tự thêm", role: .destructive) { store.delete([p.code]); result = "Đã xoá, bấm quay lại" } }
                 Button("Chú thích: gõ tay") { edit(false) }
                 Button("Chú thích: quét chữ trên áo") { edit(true) }
             } label: { Image(systemName: "ellipsis.circle") }
